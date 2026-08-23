@@ -96,7 +96,7 @@ func TestMergeCodexConfigAndInstructionsAreIdempotent(t *testing.T) {
 	}
 	for _, expected := range []string{
 		"knowbrew knowledge [filters] -- <keywords>",
-		"knowbrew feedstock --subject <name> <keywords...>",
+		"knowbrew feedstock [filters] -- <keywords>",
 		"knowbrew document [filters] -- <keywords>",
 		"Always place search keywords after `--`",
 		"human-approved knowledge",
