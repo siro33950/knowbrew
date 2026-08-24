@@ -104,10 +104,77 @@ echo "backend warning" >&2
 	}
 }
 
+func TestCommandRunnerSendsPromptThroughStdin(t *testing.T) {
+	binDir := t.TempDir()
+	writeExecutable(t, filepath.Join(binDir, "claude"), `#!/bin/sh
+printf '%s\n' "$@" > "$ARGUMENTS_PATH"
+dd of="$STDIN_PATH" 2>/dev/null
+printf '%s\n' '{"type":"result","structured_output":{"marker":"ok"}}'
+`)
+	writeExecutable(t, filepath.Join(binDir, "codex"), `#!/bin/sh
+printf '%s\n' "$@" > "$ARGUMENTS_PATH"
+dd of="$STDIN_PATH" 2>/dev/null
+result_path=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--output-last-message" ]; then result_path="$2"; shift 2; continue; fi
+  shift
+done
+printf '%s' '{"marker":"ok"}' > "$result_path"
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	prompt := "SECRET PROMPT ARGUMENT\nwith multiple lines"
+	for _, backend := range []string{"claude-cli", "codex-cli"} {
+		t.Run(backend, func(t *testing.T) {
+			root := t.TempDir()
+			argumentsPath := filepath.Join(root, "arguments.txt")
+			stdinPath := filepath.Join(root, "stdin.txt")
+			t.Setenv("ARGUMENTS_PATH", argumentsPath)
+			t.Setenv("STDIN_PATH", stdinPath)
+			runner := &CommandRunner{
+				Config: config.Config{
+					Root: root, Path: filepath.Join(root, ".knowbrew", "config.toml"),
+					LLM: config.LLM{Backend: backend, Timeout: "5s"},
+				},
+				Executable: filepath.Join(root, "knowbrew"),
+				WorkDir:    root,
+			}
+
+			result, err := runner.Run(context.Background(), TaskBrew, "subject", prompt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, want := string(result.Output), `{"marker":"ok"}`; got != want {
+				t.Fatalf("structured output = %s, want %s", got, want)
+			}
+			arguments, err := os.ReadFile(argumentsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(arguments), "SECRET PROMPT ARGUMENT") {
+				t.Fatalf("prompt appears in argv:\n%s", arguments)
+			}
+			stdin, err := os.ReadFile(stdinPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(stdin); got != prompt {
+				t.Fatalf("stdin = %q, want %q", got, prompt)
+			}
+			args := strings.Fields(string(arguments))
+			if backend == "claude-cli" && !containsString(args, "-p") {
+				t.Fatalf("claude arguments = %#v, want print mode", args)
+			}
+			if backend == "codex-cli" && !containsString(args, "-") {
+				t.Fatalf("codex arguments = %#v, want stdin prompt marker", args)
+			}
+		})
+	}
+}
+
 func TestCommandRunnerRemovesEchoedPromptFromFailure(t *testing.T) {
 	binDir := t.TempDir()
 	writeExecutable(t, filepath.Join(binDir, "claude"), `#!/bin/sh
-printf '%s\n' "$2" >&2
+cat >&2
 echo "ERROR: Selected model is at capacity." >&2
 exit 7
 `)

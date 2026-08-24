@@ -106,7 +106,7 @@ func (runner *CommandRunner) Run(
 	switch runner.Config.LLM.Backend {
 	case "claude-cli":
 		args := []string{
-			"-p", prompt,
+			"-p",
 			"--permission-mode", "dontAsk",
 			"--safe-mode",
 			"--no-session-persistence",
@@ -145,11 +145,12 @@ func (runner *CommandRunner) Run(
 		if model != "" {
 			args = append(args, "--model", model)
 		}
-		args = append(args, prompt)
+		args = append(args, "-")
 		command = exec.CommandContext(runContext, "codex", args...)
 	default:
 		return RunResult{}, fmt.Errorf("unsupported command LLM backend %q", runner.Config.LLM.Backend)
 	}
+	command.Stdin = strings.NewReader(prompt)
 	configureCommandTermination(command)
 	command.Dir = runner.WorkDir
 	invocationID := newInvocationID()
