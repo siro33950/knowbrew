@@ -833,28 +833,19 @@ func deleteDocument(ctx context.Context, transaction *sql.Tx, recordKey string) 
 
 func queryIndex(ctx context.Context, database *sql.DB, options SearchOptions) (SearchResponse, error) {
 	where, args := filters(options)
-	terms := keywordTerms(options.Keywords)
-	useFTS := len(terms) > 0 && supportsTrigramQuery(terms)
-	if len(terms) > 0 && !useFTS {
-		for _, term := range terms {
-			where += ` AND d.searchable LIKE ? ESCAPE '\'`
-			args = append(args, likePattern(term))
-		}
-	}
-
-	match := ftsExpression(terms)
+	textQuery := newTextSearchQuery(options.Keywords)
+	countWith, countFrom, countMatchArgs := textQuery.tableSQL(false)
+	predicate, predicateArgs := textQuery.predicateSQL()
 	var total int
-	if useFTS {
-		statement := `SELECT count(*) FROM documents_fts f
-			JOIN documents d ON d.rowid=f.rowid
-			WHERE documents_fts MATCH ?` + where
-		if err := database.QueryRowContext(ctx, statement, append([]any{match}, args...)...).Scan(&total); err != nil {
-			return SearchResponse{}, err
-		}
-	} else {
-		if err := database.QueryRowContext(ctx, `SELECT count(*) FROM documents d WHERE 1=1`+where, args...).Scan(&total); err != nil {
-			return SearchResponse{}, err
-		}
+	countArgs := append([]any{}, countMatchArgs...)
+	countArgs = append(countArgs, args...)
+	countArgs = append(countArgs, predicateArgs...)
+	if err := database.QueryRowContext(
+		ctx,
+		countWith+`SELECT count(*)`+countFrom+` WHERE 1=1`+where+predicate,
+		countArgs...,
+	).Scan(&total); err != nil {
+		return SearchResponse{}, err
 	}
 
 	selectColumns := `d.id,d.timestamp,d.summary,d.subjects,d.type,d.supersedes,d.claim,d.path,d.status`
@@ -863,12 +854,15 @@ func queryIndex(ctx context.Context, database *sql.DB, options SearchOptions) (S
 		err  error
 	)
 	switch {
-	case useFTS:
-		statement := `SELECT ` + selectColumns + `,-bm25(documents_fts) AS score
-			FROM documents_fts f JOIN documents d ON d.rowid=f.rowid
-			WHERE documents_fts MATCH ?` + where + `
-			ORDER BY score DESC,d.timestamp_ns DESC LIMIT ?`
-		queryArgs := append([]any{match}, args...)
+	case textQuery.hasTerms():
+		with, from, matchArgs := textQuery.tableSQL(true)
+		order, orderArgs := textQuery.orderSQL()
+		statement := with + `SELECT ` + selectColumns + `,` + textQuery.scoreSQL() + ` AS score` +
+			from + ` WHERE 1=1` + where + predicate + order + ` LIMIT ?`
+		queryArgs := append([]any{}, matchArgs...)
+		queryArgs = append(queryArgs, args...)
+		queryArgs = append(queryArgs, predicateArgs...)
+		queryArgs = append(queryArgs, orderArgs...)
 		queryArgs = append(queryArgs, options.Limit)
 		rows, err = database.QueryContext(ctx, statement, queryArgs...)
 	case options.Last > 0:
@@ -955,7 +949,7 @@ func queryIndex(ctx context.Context, database *sql.DB, options SearchOptions) (S
 		if score.Valid {
 			value := score.Float64
 			result.Score = &value
-		} else if len(terms) > 0 {
+		} else if textQuery.hasTerms() {
 			value := float64(0)
 			result.Score = &value
 		}
@@ -1227,25 +1221,120 @@ func keywordTerms(keywords []string) []string {
 	return terms
 }
 
-func supportsTrigramQuery(terms []string) bool {
-	for _, term := range terms {
-		if utf8.RuneCountInString(term) < 3 {
-			return false
-		}
-	}
-	return true
+type textSearchQuery struct {
+	terms         []string
+	match         string
+	fallbackTerms []string
 }
 
-func ftsExpression(terms []string) string {
+func newTextSearchQuery(keywords []string) textSearchQuery {
+	query := textSearchQuery{terms: keywordTerms(keywords)}
+	seen := make(map[string]struct{})
+	var trigrams []string
+	for _, term := range query.terms {
+		runes := []rune(term)
+		if len(runes) < 3 {
+			query.fallbackTerms = append(query.fallbackTerms, term)
+			continue
+		}
+		for index := 0; index <= len(runes)-3; index++ {
+			trigram := string(runes[index : index+3])
+			if _, exists := seen[trigram]; exists {
+				continue
+			}
+			seen[trigram] = struct{}{}
+			trigrams = append(trigrams, trigram)
+		}
+	}
+	query.match = ftsExpression(trigrams)
+	return query
+}
+
+func (query textSearchQuery) hasTerms() bool {
+	return len(query.terms) > 0
+}
+
+func (query textSearchQuery) tableSQL(includeRank bool) (string, string, []any) {
+	if query.match == "" {
+		return "", ` FROM documents d`, nil
+	}
+	join := ` JOIN fts_matches f ON f.rowid=d.rowid`
+	if len(query.fallbackTerms) > 0 {
+		join = ` LEFT JOIN fts_matches f ON f.rowid=d.rowid`
+	}
+	columns := `rowid`
+	if includeRank {
+		columns += `,bm25(documents_fts) AS rank`
+	}
+	with := `WITH fts_matches AS (
+		SELECT ` + columns + `
+		FROM documents_fts WHERE documents_fts MATCH ?
+	) `
+	return with, ` FROM documents d` + join, []any{query.match}
+}
+
+func (query textSearchQuery) predicateSQL() (string, []any) {
+	if len(query.fallbackTerms) == 0 {
+		return "", nil
+	}
+	expression, args := likeAnyExpression(query.fallbackTerms)
+	if query.match != "" {
+		return ` AND (f.rowid IS NOT NULL OR (` + expression + `))`, args
+	}
+	return ` AND (` + expression + `)`, args
+}
+
+func (query textSearchQuery) scoreSQL() string {
+	if query.match != "" {
+		return `-f.rank`
+	}
+	return `NULL`
+}
+
+func (query textSearchQuery) orderSQL() (string, []any) {
+	switch {
+	case query.match != "" && len(query.fallbackTerms) > 0:
+		fallbackRank, args := likeMatchCountExpression(query.fallbackTerms)
+		return ` ORDER BY CASE WHEN f.rowid IS NOT NULL THEN 0 ELSE 1 END,
+			f.rank,CASE WHEN f.rowid IS NULL THEN (` + fallbackRank + `) ELSE 0 END DESC,
+			d.timestamp_ns DESC,d.id`, args
+	case query.match != "":
+		return ` ORDER BY f.rank,d.timestamp_ns DESC,d.id`, nil
+	case len(query.fallbackTerms) > 0:
+		fallbackRank, args := likeMatchCountExpression(query.fallbackTerms)
+		return ` ORDER BY (` + fallbackRank + `) DESC,d.timestamp_ns DESC,d.id`, args
+	default:
+		return ` ORDER BY d.timestamp_ns DESC,d.id`, nil
+	}
+}
+
+func ftsExpression(trigrams []string) string {
+	parts := make([]string, 0, len(trigrams))
+	for _, trigram := range trigrams {
+		trigram = strings.ReplaceAll(trigram, `"`, `""`)
+		parts = append(parts, `"`+trigram+`"`)
+	}
+	return strings.Join(parts, " OR ")
+}
+
+func likeAnyExpression(terms []string) (string, []any) {
 	parts := make([]string, 0, len(terms))
+	args := make([]any, 0, len(terms))
 	for _, term := range terms {
-		term = strings.ReplaceAll(term, `"`, `""`)
-		parts = append(parts, `"`+term+`"`)
+		parts = append(parts, `d.searchable LIKE ? ESCAPE '\'`)
+		args = append(args, likePattern(term))
 	}
-	if len(parts) == 0 {
-		return ""
+	return strings.Join(parts, " OR "), args
+}
+
+func likeMatchCountExpression(terms []string) (string, []any) {
+	parts := make([]string, 0, len(terms))
+	args := make([]any, 0, len(terms))
+	for _, term := range terms {
+		parts = append(parts, `CASE WHEN d.searchable LIKE ? ESCAPE '\' THEN 1 ELSE 0 END`)
+		args = append(args, likePattern(term))
 	}
-	return strings.Join(parts, " AND ")
+	return strings.Join(parts, "+"), args
 }
 
 func likePattern(term string) string {

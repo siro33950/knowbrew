@@ -82,6 +82,57 @@ func TestGatewaySearchReportsExactTotalBeyondRankingDepth(t *testing.T) {
 	}
 }
 
+func TestGatewayTextUsesTrigramORAndShortFallbackRanking(t *testing.T) {
+	dataStore := newStore(t)
+	base := time.Date(2026, 8, 24, 0, 0, 0, 0, time.UTC)
+	writeFeedstock(t, dataStore, "fs-fts", base, "rollback policy")
+	writeFeedstock(t, dataStore, "fs-fallback-one", base.Add(3*time.Second), "Go tooling")
+	writeFeedstock(t, dataStore, "fs-fallback-two", base.Add(time.Second), "Go and AI tooling")
+	writeFeedstock(t, dataStore, "fs-unmatched", base.Add(4*time.Second), "unrelated")
+	gateway := Gateway{Store: dataStore}
+	if _, _, err := gateway.Synchronize(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	ranked, err := gateway.Text(context.Background(), searchapp.Options{
+		Target: searchapp.TargetFeedstock, Keywords: []string{"rollback", "Go", "AI"},
+	}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"fs-fts", "fs-fallback-two", "fs-fallback-one"}
+	if len(ranked) != len(want) {
+		t.Fatalf("ranked IDs = %#v", ranked)
+	}
+	for index, id := range want {
+		if ranked[index].ID != id || ranked[index].Rank != index+1 {
+			t.Fatalf("ranked ID %d = %#v, want %q", index, ranked[index], id)
+		}
+	}
+	options := searchapp.Options{
+		Target: searchapp.TargetFeedstock, Keywords: []string{"rollback", "Go", "AI"},
+	}
+	count, err := gateway.textCount(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != len(want) {
+		t.Fatalf("text count = %d, want %d", count, len(want))
+	}
+	matching, err := gateway.textMatchingIDs(context.Background(), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matching) != len(want) {
+		t.Fatalf("matching IDs = %#v", matching)
+	}
+	for _, id := range want {
+		if _, exists := matching[id]; !exists {
+			t.Fatalf("matching IDs do not contain %q: %#v", id, matching)
+		}
+	}
+}
+
 func TestOpenVectorIndexReadOnlyRejectsWrites(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "vectors.sqlite")
 	database, err := openVectorIndex(context.Background(), path)

@@ -177,21 +177,20 @@ func (gateway Gateway) Text(
 		return nil, err
 	}
 	defer func() { _ = database.Close() }()
-	where, args, terms, useFTS := textQueryParts(options)
-	var rows *sql.Rows
-	if useFTS {
-		statement := `SELECT d.id FROM documents_fts f
-			JOIN documents d ON d.rowid=f.rowid
-			WHERE documents_fts MATCH ?` + where + `
-			ORDER BY bm25(documents_fts),d.timestamp_ns DESC,d.id LIMIT ?`
-		queryArgs := append([]any{ftsExpression(terms)}, args...)
-		rows, err = database.QueryContext(ctx, statement, append(queryArgs, limit)...)
-	} else {
-		rows, err = database.QueryContext(ctx,
-			`SELECT d.id FROM documents d WHERE 1=1`+where+`
-			ORDER BY d.timestamp_ns DESC,d.id LIMIT ?`, append(args, limit)...,
-		)
-	}
+	where, args, textQuery := textQueryParts(options)
+	with, from, matchArgs := textQuery.tableSQL(true)
+	predicate, predicateArgs := textQuery.predicateSQL()
+	order, orderArgs := textQuery.orderSQL()
+	queryArgs := append([]any{}, matchArgs...)
+	queryArgs = append(queryArgs, args...)
+	queryArgs = append(queryArgs, predicateArgs...)
+	queryArgs = append(queryArgs, orderArgs...)
+	queryArgs = append(queryArgs, limit)
+	rows, err := database.QueryContext(
+		ctx,
+		with+`SELECT d.id`+from+` WHERE 1=1`+where+predicate+order+` LIMIT ?`,
+		queryArgs...,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -352,19 +351,18 @@ func (gateway Gateway) textCount(ctx context.Context, options searchapp.Options)
 		return 0, err
 	}
 	defer func() { _ = database.Close() }()
-	where, args, terms, useFTS := textQueryParts(options)
+	where, args, textQuery := textQueryParts(options)
+	with, from, matchArgs := textQuery.tableSQL(false)
+	predicate, predicateArgs := textQuery.predicateSQL()
+	queryArgs := append([]any{}, matchArgs...)
+	queryArgs = append(queryArgs, args...)
+	queryArgs = append(queryArgs, predicateArgs...)
 	var count int
-	if useFTS {
-		statement := `SELECT count(*) FROM documents_fts f
-			JOIN documents d ON d.rowid=f.rowid
-			WHERE documents_fts MATCH ?` + where
-		queryArgs := append([]any{ftsExpression(terms)}, args...)
-		err = database.QueryRowContext(ctx, statement, queryArgs...).Scan(&count)
-	} else {
-		err = database.QueryRowContext(ctx,
-			`SELECT count(*) FROM documents d WHERE 1=1`+where, args...,
-		).Scan(&count)
-	}
+	err = database.QueryRowContext(
+		ctx,
+		with+`SELECT count(*)`+from+` WHERE 1=1`+where+predicate,
+		queryArgs...,
+	).Scan(&count)
 	return count, err
 }
 
@@ -377,19 +375,17 @@ func (gateway Gateway) textMatchingIDs(
 		return nil, err
 	}
 	defer func() { _ = database.Close() }()
-	where, args, terms, useFTS := textQueryParts(options)
-	var rows *sql.Rows
-	if useFTS {
-		statement := `SELECT d.id FROM documents_fts f
-			JOIN documents d ON d.rowid=f.rowid
-			WHERE documents_fts MATCH ?` + where
-		queryArgs := append([]any{ftsExpression(terms)}, args...)
-		rows, err = database.QueryContext(ctx, statement, queryArgs...)
-	} else {
-		rows, err = database.QueryContext(ctx,
-			`SELECT d.id FROM documents d WHERE 1=1`+where, args...,
-		)
-	}
+	where, args, textQuery := textQueryParts(options)
+	with, from, matchArgs := textQuery.tableSQL(false)
+	predicate, predicateArgs := textQuery.predicateSQL()
+	queryArgs := append([]any{}, matchArgs...)
+	queryArgs = append(queryArgs, args...)
+	queryArgs = append(queryArgs, predicateArgs...)
+	rows, err := database.QueryContext(
+		ctx,
+		with+`SELECT d.id`+from+` WHERE 1=1`+where+predicate,
+		queryArgs...,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -429,17 +425,9 @@ func (gateway Gateway) vectorEligibleIDs(
 	return result, rows.Err()
 }
 
-func textQueryParts(options searchapp.Options) (string, []any, []string, bool) {
+func textQueryParts(options searchapp.Options) (string, []any, textSearchQuery) {
 	where, args := filters(legacyOptions(options))
-	terms := keywordTerms(options.Keywords)
-	useFTS := len(terms) > 0 && supportsTrigramQuery(terms)
-	if len(terms) > 0 && !useFTS {
-		for _, term := range terms {
-			where += ` AND d.searchable LIKE ? ESCAPE '\'`
-			args = append(args, likePattern(term))
-		}
-	}
-	return where, args, terms, useFTS
+	return where, args, newTextSearchQuery(options.Keywords)
 }
 
 func idSet(rows *sql.Rows) (map[string]struct{}, error) {
