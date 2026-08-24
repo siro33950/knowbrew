@@ -63,6 +63,9 @@ func TestSaveAndLoadUsesRootLocalConfigAndGlobalLocator(t *testing.T) {
 	if loaded.Draw.MaxContextTurns != DefaultDrawMaxContextTurns {
 		t.Fatalf("draw max context turns = %d, want %d", loaded.Draw.MaxContextTurns, DefaultDrawMaxContextTurns)
 	}
+	if loaded.Brew.BatchSize != DefaultBrewBatchSize {
+		t.Fatalf("brew batch size = %d, want %d", loaded.Brew.BatchSize, DefaultBrewBatchSize)
+	}
 	if _, err := os.Stat(filepath.Join(home, ".config", "knowbrew", "location.toml")); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +132,7 @@ func TestLLMTimeoutDuration(t *testing.T) {
 		want    time.Duration
 		wantErr string
 	}{
-		{name: "default", want: DefaultLLMTimeout},
+		{name: "default", want: 3 * time.Minute},
 		{name: "custom", value: "45s", want: 45 * time.Second},
 		{name: "invalid", value: "later", wantErr: "invalid LLM timeout"},
 		{name: "non-positive", value: "0s", wantErr: "greater than zero"},
@@ -161,8 +164,8 @@ func TestNormalizePopulatesDefaultLLMTimeout(t *testing.T) {
 	if err := cfg.Normalize(); err != nil {
 		t.Fatal(err)
 	}
-	if cfg.LLM.Timeout != DefaultLLMTimeout.String() {
-		t.Fatalf("timeout = %q, want %q", cfg.LLM.Timeout, DefaultLLMTimeout.String())
+	if cfg.LLM.Timeout != "3m0s" {
+		t.Fatalf("timeout = %q, want %q", cfg.LLM.Timeout, "3m0s")
 	}
 	if cfg.Draw.Concurrency != DefaultDrawConcurrency {
 		t.Fatalf("draw concurrency = %d, want %d", cfg.Draw.Concurrency, DefaultDrawConcurrency)
@@ -172,6 +175,9 @@ func TestNormalizePopulatesDefaultLLMTimeout(t *testing.T) {
 	}
 	if cfg.Draw.MaxContextTurns != DefaultDrawMaxContextTurns {
 		t.Fatalf("draw max context turns = %d, want %d", cfg.Draw.MaxContextTurns, DefaultDrawMaxContextTurns)
+	}
+	if cfg.Brew.BatchSize != DefaultBrewBatchSize {
+		t.Fatalf("brew batch size = %d, want %d", cfg.Brew.BatchSize, DefaultBrewBatchSize)
 	}
 }
 
@@ -399,6 +405,45 @@ func TestLoadContextMaxTokensDefaultsAndValidation(t *testing.T) {
 			}
 			if loaded.Context.MaxTokens != test.want {
 				t.Fatalf("max_tokens = %d, want %d", loaded.Context.MaxTokens, test.want)
+			}
+		})
+	}
+}
+
+func TestLoadBrewBatchSizeDefaultsAndValidation(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		section string
+		want    int
+		wantErr bool
+	}{
+		{name: "missing brew section", want: 50},
+		{name: "explicit", section: "\n[brew]\nbatch_size = 25\n", want: 25},
+		{name: "zero", section: "\n[brew]\nbatch_size = 0\n", wantErr: true},
+		{name: "negative", section: "\n[brew]\nbatch_size = -1\n", wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			path := DefaultConfigPath(root)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			data := []byte(drawStageConfig(test.section))
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := LoadPath(path)
+			if test.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "brew batch_size must be at least 1") {
+					t.Fatalf("error = %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.Brew.BatchSize != test.want {
+				t.Fatalf("batch_size = %d, want %d", loaded.Brew.BatchSize, test.want)
 			}
 		})
 	}

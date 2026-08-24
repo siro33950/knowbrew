@@ -20,11 +20,12 @@ const (
 	InvocationFeedstockEnvironment = "KNOWBREW_INVOCATION_FEEDSTOCK"
 	InvocationIDEnvironment        = "KNOWBREW_INVOCATION_ID"
 	InvocationTaskEnvironment      = "KNOWBREW_INVOCATION_TASK"
-	DefaultLLMTimeout              = 5 * time.Minute
+	DefaultLLMTimeout              = 3 * time.Minute
 	DefaultContextMaxTokens        = 2000
 	DefaultDrawConcurrency         = 5
 	DefaultDrawContextTurns        = 3
 	DefaultDrawMaxContextTurns     = 20
+	DefaultBrewBatchSize           = 50
 	DefaultDrawDraftEffort         = "low"
 	DefaultDistillEffort           = "high"
 	DefaultEmbeddingModel          = EmbeddingRuri
@@ -54,6 +55,10 @@ type Draw struct {
 	MaxContextTurns int `toml:"max_context_turns"`
 }
 
+type Brew struct {
+	BatchSize int `toml:"batch_size"`
+}
+
 type Context struct {
 	MaxTokens int `toml:"max_tokens"`
 }
@@ -74,6 +79,7 @@ type Config struct {
 	Root      string    `toml:"root"`
 	LLM       LLM       `toml:"llm"`
 	Draw      Draw      `toml:"draw"`
+	Brew      Brew      `toml:"brew"`
 	Context   Context   `toml:"context"`
 	Embedding Embedding `toml:"embedding"`
 	Sources   []Source  `toml:"sources"`
@@ -83,6 +89,7 @@ type Config struct {
 	drawConcurrencySet   bool   `toml:"-"`
 	drawContextTurnsSet  bool   `toml:"-"`
 	drawMaxContextSet    bool   `toml:"-"`
+	brewBatchSizeSet     bool   `toml:"-"`
 	drawDraftEffortSet   bool   `toml:"-"`
 	drawExtractEffortSet bool   `toml:"-"`
 	brewEffortSet        bool   `toml:"-"`
@@ -175,6 +182,7 @@ func loadPath(path string, migrate bool) (Config, error) {
 	cfg.drawConcurrencySet = metadata.IsDefined("draw", "concurrency")
 	cfg.drawContextTurnsSet = metadata.IsDefined("draw", "context_turns")
 	cfg.drawMaxContextSet = metadata.IsDefined("draw", "max_context_turns")
+	cfg.brewBatchSizeSet = metadata.IsDefined("brew", "batch_size")
 	cfg.drawDraftEffortSet = metadata.IsDefined("llm", "draw_draft_effort")
 	cfg.drawExtractEffortSet = metadata.IsDefined("llm", "draw_extract_effort")
 	cfg.brewEffortSet = metadata.IsDefined("llm", "brew_effort")
@@ -329,6 +337,12 @@ func (cfg *Config) Normalize() error {
 	if cfg.Draw.MaxContextTurns < cfg.Draw.ContextTurns {
 		return errors.New("draw max_context_turns must be at least context_turns")
 	}
+	if cfg.Brew.BatchSize == 0 && !cfg.brewBatchSizeSet {
+		cfg.Brew.BatchSize = DefaultBrewBatchSize
+	}
+	if cfg.Brew.BatchSize < 1 {
+		return errors.New("brew batch_size must be at least 1")
+	}
 	if cfg.Context.MaxTokens == 0 && !cfg.contextMaxTokensSet {
 		cfg.Context.MaxTokens = DefaultContextMaxTokens
 	}
@@ -441,6 +455,9 @@ func Save(root string, cfg Config) (string, error) {
 	}
 	if onDisk.Draw.MaxContextTurns == 0 {
 		onDisk.Draw.MaxContextTurns = DefaultDrawMaxContextTurns
+	}
+	if onDisk.Brew.BatchSize == 0 {
+		onDisk.Brew.BatchSize = DefaultBrewBatchSize
 	}
 	if onDisk.Context.MaxTokens == 0 {
 		onDisk.Context.MaxTokens = DefaultContextMaxTokens
