@@ -50,6 +50,42 @@ type crossCuttingRunner struct {
 	judgments map[string]json.RawMessage
 }
 
+type batchRecordingRunner struct {
+	ids       []string
+	mu        sync.Mutex
+	groupRuns int
+	maxBatch  int
+}
+
+func (runner *batchRecordingRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	_ string,
+	prompt string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		groups := make([]map[string][]string, 0)
+		for _, id := range runner.ids {
+			if strings.Contains(prompt, `"id": "`+id+`"`) {
+				groups = append(groups, map[string][]string{"knowledge_ids": {id}})
+			}
+		}
+		runner.mu.Lock()
+		runner.groupRuns++
+		runner.maxBatch = max(runner.maxBatch, len(groups))
+		runner.mu.Unlock()
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return agent.RunResult{Output: output}, err
+	case agent.TaskBrewRelate:
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+}
+
 func (runner crossCuttingRunner) Run(
 	_ context.Context,
 	task agent.Task,
@@ -470,6 +506,41 @@ func TestB004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, id := range runner.ids {
+		file, err := dataStore.FindKnowledge(id)
+		if err != nil || file.Knowledge.OrganizedAt == nil {
+			t.Fatalf("%s = %#v, error = %v", id, file.Knowledge, err)
+		}
+	}
+}
+
+func TestBrewBatchSizeBoundsEveryPhase1Prompt(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	ids := []string{"kn-1", "kn-2", "kn-3", "kn-4", "kn-5"}
+	for index, id := range ids {
+		seedKnowledge(
+			t, dataStore, repository, id, "knowbrew", "Fact "+id+".",
+			base.Add(time.Duration(index)*time.Minute), false,
+		)
+	}
+	runner := &batchRecordingRunner{ids: ids}
+	summary, err := (Service{
+		Settings: Settings{Concurrency: 3, BatchSize: 2}, Repository: repository, Runner: runner,
+	}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.SubjectsProcessed != 1 || summary.SubjectsFailed != 0 {
+		t.Fatalf("summary = %#v", summary)
+	}
+	runner.mu.Lock()
+	groupRuns, maxBatch := runner.groupRuns, runner.maxBatch
+	runner.mu.Unlock()
+	if groupRuns != 3 || maxBatch != 2 {
+		t.Fatalf("Phase 1 calls = %d, largest batch = %d", groupRuns, maxBatch)
+	}
+	for _, id := range ids {
 		file, err := dataStore.FindKnowledge(id)
 		if err != nil || file.Knowledge.OrganizedAt == nil {
 			t.Fatalf("%s = %#v, error = %v", id, file.Knowledge, err)
