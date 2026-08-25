@@ -19,6 +19,7 @@ type Repository interface {
 	LoadMasters(string) ([]domain.MasterEntry, []diagnostic.Warning, error)
 	KnowledgeTypes() ([]domain.MasterEntry, error)
 	ListKnowledge() ([]KnowledgeDocument, []diagnostic.Warning, error)
+	FindKnowledge(string) (KnowledgeDocument, error)
 	Transaction(context.Context, func(Transaction) error) error
 	ReadWritingGuide(string) (string, bool, error)
 }

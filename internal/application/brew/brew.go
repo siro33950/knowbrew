@@ -312,12 +312,14 @@ func (service Service) processSubject(
 		committed := false
 		var groupFailure error
 		for attempt := 0; attempt < 2; attempt++ {
-			applyWarnings, applyErr := commitGroupPlan(
-				ctx, service.Repository, cache, resources, plan,
+			changes, applyErr := commitGroupPlan(
+				ctx, service.Repository, resources, plan, snapshot.Records,
 			)
-			result.warnings = append(result.warnings, applyWarnings...)
 			if !errors.Is(applyErr, errPhase3TargetChanged) {
 				if applyErr == nil {
+					for id, record := range changes {
+						snapshot.Records[id] = record
+					}
 					committed = true
 					result.changed = true
 				} else {
@@ -329,16 +331,9 @@ func (service Service) processSubject(
 				groupFailure = errPhase3TargetChanged
 				break
 			}
-			current, reloadWarnings, reloadErr := loadSubjectSnapshot(
-				service.Repository, cache, snapshot.Subject,
-			)
-			result.warnings = append(result.warnings, reloadWarnings...)
-			if reloadErr != nil {
-				groupFailure = reloadErr
-				break
-			}
 			replanned, replanUsage, replanErr := evaluatePhase3(
-				ctx, pool, service.Candidates, resources, originalPlan, current.Heads,
+				ctx, pool, service.Candidates, resources, originalPlan,
+				domain.KnowledgeHeadsBySubject(snapshot.Records, snapshot.Subject),
 			)
 			result.usage.Add(replanUsage)
 			if replanErr != nil {

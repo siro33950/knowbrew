@@ -58,6 +58,20 @@ type batchRecordingRunner struct {
 	maxBatch   int
 }
 
+type listCountingRepository struct {
+	Repository
+	listCalls atomic.Int32
+}
+
+func (repository *listCountingRepository) ListKnowledge() (
+	[]KnowledgeDocument,
+	[]diagnostic.Warning,
+	error,
+) {
+	repository.listCalls.Add(1)
+	return repository.Repository.ListKnowledge()
+}
+
 func (runner *batchRecordingRunner) Run(
 	_ context.Context,
 	task agent.Task,
@@ -875,7 +889,7 @@ func TestCommitGroupPlanMapsGeneratedKnowledgeIDByInput(t *testing.T) {
 		},
 	}
 	if _, err := commitGroupPlan(
-		context.Background(), repository, newFeedstockCache(), resources, plan,
+		context.Background(), repository, resources, plan, snapshot.Records,
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -892,6 +906,44 @@ func TestCommitGroupPlanMapsGeneratedKnowledgeIDByInput(t *testing.T) {
 		domain.UniqueSorted([]string{second.Knowledge.ID, secondHead.Knowledge.ID}),
 	) {
 		t.Fatalf("second merged Knowledge = %#v, error = %v", secondMerged, err)
+	}
+}
+
+func TestCommitGroupsDoNotRepeatFullKnowledgeScan(t *testing.T) {
+	root := t.TempDir()
+	dataStore, baseRepository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	ids := []string{"kn-first", "kn-second", "kn-third", "kn-fourth"}
+	for index, id := range ids {
+		seedKnowledge(
+			t, dataStore, baseRepository, id, "knowbrew", "Fact "+id+".",
+			base.Add(time.Duration(index)*time.Minute), false,
+		)
+	}
+	repository := &listCountingRepository{Repository: baseRepository}
+	runner := &batchRecordingRunner{ids: ids}
+	service := Service{Repository: repository, Runner: runner}
+	result := service.processSubject(
+		context.Background(),
+		newFeedstockCache(),
+		llmWorkerPool{runner: runner, slots: make(chan struct{}, 4)},
+		"knowbrew",
+		len(ids),
+	)
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	if !result.changed {
+		t.Fatal("no semantic group was committed")
+	}
+	if calls := repository.listCalls.Load(); calls != 1 {
+		t.Fatalf("ListKnowledge calls = %d", calls)
+	}
+	for _, id := range ids {
+		file, err := dataStore.FindKnowledge(id)
+		if err != nil || file.Knowledge.OrganizedAt == nil {
+			t.Fatalf("%s = %#v, error = %v", id, file.Knowledge, err)
+		}
 	}
 }
 

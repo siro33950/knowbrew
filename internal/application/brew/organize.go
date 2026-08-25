@@ -18,6 +18,7 @@ type SubjectSnapshot struct {
 	Inputs  []domain.KnowledgeRecord
 	Heads   []domain.KnowledgeRecord
 	Digests map[string]string
+	Records map[string]domain.KnowledgeRecord
 }
 
 // feedstockCache keeps establishing Feedstocks for one Brew run. FindFeedstock
@@ -76,7 +77,7 @@ func loadSubjectSnapshot(
 		return SubjectSnapshot{}, warnings, err
 	}
 	snapshot := SubjectSnapshot{
-		Subject: subject, Digests: make(map[string]string),
+		Subject: subject, Digests: make(map[string]string), Records: records,
 	}
 	for _, document := range documents {
 		if domain.MasterName(document.Knowledge.Subject) != subject {
@@ -103,25 +104,22 @@ var errPhase3TargetChanged = errors.New("phase 3 target is no longer a current h
 func commitGroupPlan(
 	ctx context.Context,
 	repository Repository,
-	cache *feedstockCache,
 	resources promptResources,
 	plan groupPlan,
-) ([]diagnostic.Warning, error) {
-	var warnings []diagnostic.Warning
+	records map[string]domain.KnowledgeRecord,
+) (map[string]domain.KnowledgeRecord, error) {
+	var changed map[string]domain.KnowledgeRecord
 	err := repository.Transaction(ctx, func(transaction Transaction) error {
-		documents, readWarnings, err := repository.ListKnowledge()
-		warnings = readWarnings
-		if err != nil {
-			return err
-		}
-		byID := make(map[string]KnowledgeDocument, len(documents))
-		for _, document := range documents {
-			byID[document.Knowledge.ID] = document
-		}
 		inputs := make([]domain.KnowledgeRecord, 0, len(plan.Group.Inputs))
 		for _, snapshotInput := range plan.Group.Inputs {
-			document, exists := byID[snapshotInput.Knowledge.ID]
-			if !exists || document.Knowledge.OrganizedAt != nil ||
+			document, err := repository.FindKnowledge(snapshotInput.Knowledge.ID)
+			if err != nil {
+				return fmt.Errorf(
+					"organization input %s changed after snapshot: %w",
+					snapshotInput.Knowledge.ID, err,
+				)
+			}
+			if document.Knowledge.OrganizedAt != nil ||
 				domain.MasterName(document.Knowledge.Subject) != plan.Group.Subject {
 				return fmt.Errorf("organization input %s changed after snapshot", snapshotInput.Knowledge.ID)
 			}
@@ -129,10 +127,6 @@ func commitGroupPlan(
 				document.Digest != expected {
 				return fmt.Errorf("organization input %s changed after snapshot", snapshotInput.Knowledge.ID)
 			}
-		}
-		records, err := knowledgeRecords(repository, cache, documents, plan.Group.Subject)
-		if err != nil {
-			return err
 		}
 		currentHeads := make(map[string]struct{})
 		for _, head := range domain.KnowledgeHeadsBySubject(records, plan.Group.Subject) {
@@ -173,7 +167,7 @@ func commitGroupPlan(
 			return err
 		}
 		working := copyKnowledgeRecords(records)
-		changed := make(map[string]domain.KnowledgeRecord, len(resolved.Changed))
+		changed = make(map[string]domain.KnowledgeRecord, len(resolved.Changed))
 		mergeKnowledgeChanges(working, changed, resolved.Changed)
 		for _, operation := range plan.Phase3 {
 			generatedID := operation.GeneratedID
@@ -205,7 +199,10 @@ func commitGroupPlan(
 		}
 		return nil
 	})
-	return warnings, err
+	if err != nil {
+		return nil, err
+	}
+	return changed, nil
 }
 
 func copyKnowledgeRecords(
