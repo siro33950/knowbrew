@@ -106,7 +106,7 @@ func TestBrewPhaseSchemasSeparateGroupingComparisonAndRelation(t *testing.T) {
 		t.Fatal(err)
 	}
 	group := string(groupData)
-	for _, required := range []string{"groups", "knowledge_ids", "uniqueItems", "kn-first", "kn-second"} {
+	for _, required := range []string{"groups", "knowledge_ids", "kn-first", "kn-second"} {
 		if !strings.Contains(group, `"`+required+`"`) {
 			t.Fatalf("group schema missing %q: %s", required, group)
 		}

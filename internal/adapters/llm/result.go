@@ -59,11 +59,11 @@ func resultSchema(task Task, typeNames, knowledgeIDChoices []string) map[string]
 		return objectSchema(
 			[]string{"groups"},
 			map[string]any{"groups": map[string]any{
-				"type": "array", "minItems": 1,
+				"type": "array",
 				"items": objectSchema(
 					[]string{"knowledge_ids"},
 					map[string]any{"knowledge_ids": map[string]any{
-						"type": "array", "minItems": 1, "uniqueItems": true,
+						"type":  "array",
 						"items": knowledgeIDSchema(knowledgeIDChoices),
 					}},
 				),
