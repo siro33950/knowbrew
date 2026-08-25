@@ -63,6 +63,39 @@ type listCountingRepository struct {
 	listCalls atomic.Int32
 }
 
+type incrementalCommitRunner struct {
+	first,
+	second string
+	secondStarted chan struct{}
+	releaseSecond chan struct{}
+	startOnce     sync.Once
+}
+
+func (runner *incrementalCommitRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	key,
+	_ string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		return agent.RunResult{Output: json.RawMessage(fmt.Sprintf(
+			`{"groups":[{"knowledge_ids":[%q]},{"knowledge_ids":[%q]}]}`,
+			runner.first, runner.second,
+		))}, nil
+	case agent.TaskBrewRelate:
+		if key == runner.second {
+			runner.startOnce.Do(func() { close(runner.secondStarted) })
+			<-runner.releaseSecond
+		}
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+}
+
 func (repository *listCountingRepository) ListKnowledge() (
 	[]KnowledgeDocument,
 	[]diagnostic.Warning,
@@ -944,6 +977,83 @@ func TestCommitGroupsDoNotRepeatFullKnowledgeScan(t *testing.T) {
 		if err != nil || file.Knowledge.OrganizedAt == nil {
 			t.Fatalf("%s = %#v, error = %v", id, file.Knowledge, err)
 		}
+	}
+}
+
+func TestBrewCommitsStableReadyGroupBeforeLaterGroupFinishes(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	head := seedKnowledge(
+		t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true,
+	)
+	first := seedKnowledge(
+		t, dataStore, repository, "kn-first", "knowbrew", "First fact.",
+		base.Add(time.Minute), false,
+	)
+	second := seedKnowledge(
+		t, dataStore, repository, "kn-second", "knowbrew", "Second fact.",
+		base.Add(2*time.Minute), false,
+	)
+	runner := &incrementalCommitRunner{
+		first: first.Knowledge.ID, second: second.Knowledge.ID,
+		secondStarted: make(chan struct{}), releaseSecond: make(chan struct{}),
+	}
+	service := Service{
+		Settings: Settings{Concurrency: 2}, Repository: repository, Runner: runner,
+		Candidates: &fixedCandidateFinder{results: map[string][]string{
+			"knowbrew": {head.Knowledge.ID},
+		}},
+	}
+	done := make(chan struct {
+		summary Summary
+		err     error
+	}, 1)
+	go func() {
+		summary, err := service.Run(context.Background())
+		done <- struct {
+			summary Summary
+			err     error
+		}{summary: summary, err: err}
+	}()
+	select {
+	case <-runner.secondStarted:
+	case <-time.After(5 * time.Second):
+		close(runner.releaseSecond)
+		result := <-done
+		t.Fatalf("later group did not start: summary = %#v, error = %v", result.summary, result.err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		file, err := dataStore.FindKnowledge(first.Knowledge.ID)
+		if err != nil {
+			close(runner.releaseSecond)
+			<-done
+			t.Fatal(err)
+		}
+		if file.Knowledge.OrganizedAt != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			close(runner.releaseSecond)
+			result := <-done
+			t.Fatalf("ready group was not committed: summary = %#v, error = %v", result.summary, result.err)
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	close(runner.releaseSecond)
+	result := <-done
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	if result.summary.SubjectsProcessed != 1 || result.summary.SubjectsFailed != 0 {
+		t.Fatalf("summary = %#v", result.summary)
+	}
+	secondFile, err := dataStore.FindKnowledge(second.Knowledge.ID)
+	if err != nil || secondFile.Knowledge.OrganizedAt == nil {
+		t.Fatalf("later group = %#v, error = %v", secondFile.Knowledge, err)
 	}
 }
 

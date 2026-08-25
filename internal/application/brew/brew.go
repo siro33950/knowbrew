@@ -269,15 +269,15 @@ func (service Service) processSubject(
 	}
 	slices.SortFunc(groups, compareSemanticGroups)
 
-	planResults := make(chan phaseRunResult[groupPlan], len(groups))
-	var planners sync.WaitGroup
-	for _, group := range groups {
-		planners.Add(1)
+	planResults := make([]chan phaseRunResult[groupPlan], len(groups))
+	for index, group := range groups {
+		planResults[index] = make(chan phaseRunResult[groupPlan], 1)
 		go func() {
-			defer planners.Done()
 			base, phase2Usage, err := buildPhase2Plan(ctx, pool, resources, group)
 			if err != nil {
-				planResults <- phaseRunResult[groupPlan]{usage: phase2Usage, err: fmt.Errorf("phase 2: %w", err)}
+				planResults[index] <- phaseRunResult[groupPlan]{
+					usage: phase2Usage, err: fmt.Errorf("phase 2: %w", err),
+				}
 				return
 			}
 			plan, phase3Usage, err := evaluatePhase3(
@@ -287,27 +287,18 @@ func (service Service) processSubject(
 			if err != nil {
 				err = fmt.Errorf("phase 3: %w", err)
 			}
-			planResults <- phaseRunResult[groupPlan]{value: plan, usage: phase2Usage, err: err}
+			planResults[index] <- phaseRunResult[groupPlan]{value: plan, usage: phase2Usage, err: err}
 		}()
 	}
-	go func() {
-		planners.Wait()
-		close(planResults)
-	}()
-	var plans []groupPlan
-	for planned := range planResults {
+
+	for _, planResult := range planResults {
+		planned := <-planResult
 		result.usage.Add(planned.usage)
 		if planned.err != nil {
 			failures = append(failures, planned.err)
 			continue
 		}
-		plans = append(plans, planned.value)
-	}
-	slices.SortFunc(plans, func(left, right groupPlan) int {
-		return compareSemanticGroups(left.Group, right.Group)
-	})
-
-	for _, originalPlan := range plans {
+		originalPlan := planned.value
 		plan := originalPlan
 		committed := false
 		var groupFailure error
