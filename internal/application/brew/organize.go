@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/siro33950/knowbrew/internal/application/diagnostic"
 	"github.com/siro33950/knowbrew/internal/domain"
 )
@@ -97,77 +96,6 @@ func loadSubjectSnapshot(
 	})
 	snapshot.Heads = domain.KnowledgeHeadsBySubject(records, subject)
 	return snapshot, warnings, nil
-}
-
-func ApplyOrganization(
-	ctx context.Context,
-	repository Repository,
-	cache *feedstockCache,
-	snapshot SubjectSnapshot,
-	actions []domain.OrganizationAction,
-) (bool, []diagnostic.Warning, error) {
-	changed := false
-	var warnings []diagnostic.Warning
-	err := repository.Transaction(ctx, func(transaction Transaction) error {
-		documents, readWarnings, err := repository.ListKnowledge()
-		warnings = readWarnings
-		if err != nil {
-			return err
-		}
-		byID := make(map[string]KnowledgeDocument, len(documents))
-		for _, document := range documents {
-			byID[document.Knowledge.ID] = document
-		}
-		inputs := make([]domain.KnowledgeRecord, 0, len(snapshot.Inputs))
-		for _, input := range snapshot.Inputs {
-			document, exists := byID[input.Knowledge.ID]
-			if !exists || document.Knowledge.OrganizedAt != nil ||
-				domain.MasterName(document.Knowledge.Subject) != snapshot.Subject {
-				return fmt.Errorf("organization input %s changed after snapshot", input.Knowledge.ID)
-			}
-			if expected := snapshot.Digests[input.Knowledge.ID]; expected != "" &&
-				document.Digest != expected {
-				return fmt.Errorf("organization input %s changed after snapshot", input.Knowledge.ID)
-			}
-			inputs = append(inputs, input)
-		}
-		records, err := knowledgeRecords(repository, cache, documents, snapshot.Subject)
-		if err != nil {
-			return err
-		}
-		types, _, err := repository.LoadMasters("types")
-		if err != nil {
-			return err
-		}
-		subjects, _, err := repository.LoadMasters("subjects")
-		if err != nil {
-			return err
-		}
-		resolved, err := domain.OrganizeKnowledge(
-			inputs,
-			records,
-			actions,
-			domain.NewVocabulary(types, subjects),
-			func() string { return "kn-" + uuid.NewString() },
-			time.Now().UTC(),
-		)
-		if err != nil {
-			return err
-		}
-		ids := make([]string, 0, len(resolved.Changed))
-		for id := range resolved.Changed {
-			ids = append(ids, id)
-		}
-		slices.Sort(ids)
-		for _, id := range ids {
-			if err := transaction.StageKnowledge(resolved.Changed[id]); err != nil {
-				return err
-			}
-		}
-		changed = len(resolved.Changed) > 0
-		return nil
-	})
-	return changed, warnings, err
 }
 
 var errPhase3TargetChanged = errors.New("phase 3 target is no longer a current head")

@@ -640,42 +640,72 @@ func TestB008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
 
 func TestB027InvalidOrganizationPlanCanRetryOnlyUnfinishedInputs(t *testing.T) {
 	root := t.TempDir()
-	dataStore, repository := newBrewStore(t, root, "knowbrew")
-	first := seedKnowledge(t, dataStore, repository, "kn-first", "knowbrew", "First fact.", time.Now().UTC(), false)
-	second := seedKnowledge(t, dataStore, repository, "kn-second", "knowbrew", "Second fact.", time.Now().UTC().Add(time.Minute), false)
-	snapshot, _, err := loadSubjectSnapshot(repository, newFeedstockCache(), "knowbrew")
+	dataStore, repository := newBrewStore(t, root, "knowbrew", "other")
+	base := time.Now().UTC()
+	head := seedKnowledge(t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true)
+	first := seedKnowledge(
+		t, dataStore, repository, "kn-first", "knowbrew", "First fact.", base.Add(time.Minute), false,
+	)
+	second := seedKnowledge(
+		t, dataStore, repository, "kn-second", "knowbrew", "Second fact.", base.Add(2*time.Minute), false,
+	)
+	finder := &fixedCandidateFinder{results: map[string][]string{"knowbrew": {head.Knowledge.ID}}}
+	firstRun := crossCuttingRunner{
+		ids: []string{first.Knowledge.ID, second.Knowledge.ID},
+		judgments: map[string]json.RawMessage{
+			first.Knowledge.ID: json.RawMessage(
+				`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+			),
+			second.Knowledge.ID: json.RawMessage(fmt.Sprintf(
+				`{"judgment":{"kind":"partial","target_id":%q,"draft":{"type":"property","subject":"other","statement":"Invalid merged fact.","rationale":""}}}`,
+				head.Knowledge.ID,
+			)),
+		},
+	}
+	summary, err := (Service{
+		Repository: repository, Runner: firstRun, Candidates: finder,
+	}).Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, err = ApplyOrganization(
-		context.Background(), repository, newFeedstockCache(), snapshot, []domain.OrganizationAction{{
-			KnowledgeID: first.Knowledge.ID,
-			Resolution:  domain.Resolution{Kind: domain.ResolutionDiscard},
-		}})
-	if err == nil {
-		t.Fatal("invalid plan succeeded")
+	if summary.SubjectsFailed != 1 ||
+		!slices.Equal(summary.ChangedSubjects, []string{"knowbrew"}) {
+		t.Fatalf("first summary = %#v", summary)
 	}
-	for _, id := range []string{first.Knowledge.ID, second.Knowledge.ID} {
-		if _, err := dataStore.FindKnowledge(id); err != nil {
-			t.Fatalf("%s was partially consumed: %v", id, err)
-		}
+	firstFile, err := dataStore.FindKnowledge(first.Knowledge.ID)
+	if err != nil || firstFile.Knowledge.OrganizedAt == nil {
+		t.Fatalf("applied input = %#v, error = %v", firstFile.Knowledge, err)
 	}
-	changed, _, err := ApplyOrganization(
-		context.Background(), repository, newFeedstockCache(), snapshot, []domain.OrganizationAction{
-			{KnowledgeID: first.Knowledge.ID, Resolution: domain.Resolution{Kind: domain.ResolutionNew}},
-			{KnowledgeID: second.Knowledge.ID, Resolution: domain.Resolution{Kind: domain.ResolutionNew}},
-		})
+	firstUpdated := firstFile.Knowledge.Updated
+	secondFile, err := dataStore.FindKnowledge(second.Knowledge.ID)
+	if err != nil || secondFile.Knowledge.OrganizedAt != nil {
+		t.Fatalf("unfinished input = %#v, error = %v", secondFile.Knowledge, err)
+	}
+
+	secondRun := crossCuttingRunner{
+		ids: []string{second.Knowledge.ID},
+		judgments: map[string]json.RawMessage{
+			second.Knowledge.ID: json.RawMessage(
+				`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+			),
+		},
+	}
+	summary, err = (Service{
+		Repository: repository, Runner: secondRun, Candidates: finder,
+	}).Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !changed {
-		t.Fatal("retry did not organize the unfinished inputs")
+	if summary.SubjectsProcessed != 1 || summary.SubjectsFailed != 0 {
+		t.Fatalf("second summary = %#v", summary)
 	}
-	for _, id := range []string{first.Knowledge.ID, second.Knowledge.ID} {
-		file, err := dataStore.FindKnowledge(id)
-		if err != nil || file.Knowledge.OrganizedAt == nil {
-			t.Fatalf("%s after retry = %#v, error = %v", id, file.Knowledge, err)
-		}
+	firstFile, err = dataStore.FindKnowledge(first.Knowledge.ID)
+	if err != nil || !firstFile.Knowledge.Updated.Equal(firstUpdated) {
+		t.Fatalf("applied input changed on retry = %#v, error = %v", firstFile.Knowledge, err)
+	}
+	secondFile, err = dataStore.FindKnowledge(second.Knowledge.ID)
+	if err != nil || secondFile.Knowledge.OrganizedAt == nil {
+		t.Fatalf("retried input = %#v, error = %v", secondFile.Knowledge, err)
 	}
 }
 
@@ -721,20 +751,43 @@ func TestB023B027OrganizationLeavesInputsAddedAfterSnapshotForNextRun(t *testing
 		t, dataStore, repository, "kn-first", "knowbrew", "First fact.",
 		time.Now().UTC(), false,
 	)
-	snapshot, _, err := loadSubjectSnapshot(repository, newFeedstockCache(), "knowbrew")
-	if err != nil {
-		t.Fatal(err)
+	barrier := make(chan struct{})
+	runner := &subjectRunner{
+		barrier: barrier,
+		outputs: map[string]json.RawMessage{"knowbrew": newActionOutput(first.Knowledge.ID)},
+	}
+	service := Service{Repository: repository, Runner: runner}
+	done := make(chan struct {
+		summary Summary
+		err     error
+	}, 1)
+	go func() {
+		summary, err := service.Run(context.Background())
+		done <- struct {
+			summary Summary
+			err     error
+		}{summary: summary, err: err}
+	}()
+	deadline := time.After(5 * time.Second)
+	for runner.active.Load() == 0 {
+		select {
+		case <-deadline:
+			t.Fatal("Brew did not reach Phase 1 after loading its snapshot")
+		default:
+			time.Sleep(time.Millisecond)
+		}
 	}
 	second := seedKnowledge(
 		t, dataStore, repository, "kn-second", "knowbrew", "Second fact.",
 		time.Now().UTC().Add(time.Minute), false,
 	)
-	if _, _, err := ApplyOrganization(
-		context.Background(), repository, newFeedstockCache(), snapshot, []domain.OrganizationAction{{
-			KnowledgeID: first.Knowledge.ID,
-			Resolution:  domain.Resolution{Kind: domain.ResolutionNew},
-		}}); err != nil {
-		t.Fatal(err)
+	close(barrier)
+	result := <-done
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	if result.summary.SubjectsProcessed != 1 || result.summary.SubjectsFailed != 0 {
+		t.Fatalf("first summary = %#v", result.summary)
 	}
 	firstFile, err := dataStore.FindKnowledge(first.Knowledge.ID)
 	if err != nil || firstFile.Knowledge.OrganizedAt == nil {
@@ -743,6 +796,23 @@ func TestB023B027OrganizationLeavesInputsAddedAfterSnapshotForNextRun(t *testing
 	secondFile, err := dataStore.FindKnowledge(second.Knowledge.ID)
 	if err != nil || secondFile.Knowledge.OrganizedAt != nil {
 		t.Fatalf("new input = %#v, error = %v", secondFile.Knowledge, err)
+	}
+	firstUpdated := firstFile.Knowledge.Updated
+	runner.outputs["knowbrew"] = newActionOutput(second.Knowledge.ID)
+	summary, err := service.Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.SubjectsProcessed != 1 || summary.SubjectsFailed != 0 {
+		t.Fatalf("second summary = %#v", summary)
+	}
+	firstFile, err = dataStore.FindKnowledge(first.Knowledge.ID)
+	if err != nil || !firstFile.Knowledge.Updated.Equal(firstUpdated) {
+		t.Fatalf("snapshot input changed on retry = %#v, error = %v", firstFile.Knowledge, err)
+	}
+	secondFile, err = dataStore.FindKnowledge(second.Knowledge.ID)
+	if err != nil || secondFile.Knowledge.OrganizedAt == nil {
+		t.Fatalf("new input after retry = %#v, error = %v", secondFile.Knowledge, err)
 	}
 }
 
