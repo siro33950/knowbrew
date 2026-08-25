@@ -70,11 +70,12 @@ func (progress *brewProgress) expectBatches(count int) {
 	progress.renderLocked()
 }
 
-func (progress *brewProgress) finishBatch(usage agent.Usage) {
+// finishBatch counts a batch only once every group it produced has been
+// committed or failed. Phase 1 alone organizes nothing.
+func (progress *brewProgress) finishBatch() {
 	progress.mu.Lock()
 	defer progress.mu.Unlock()
 	progress.batchesDone++
-	progress.usage.Add(usage)
 	progress.renderLocked()
 }
 
@@ -330,115 +331,95 @@ func (service Service) processSubject(
 		batches = append(batches, snapshot.Inputs[start:min(start+batchSize, len(snapshot.Inputs))])
 	}
 	progress.expectBatches(len(batches))
-	batchResults := make(chan phaseRunResult[[]semanticGroup], len(batches))
+	outcomes := make([]chan batchPlans, len(batches))
+	for index := range batches {
+		outcomes[index] = make(chan batchPlans, 1)
+	}
+	// batchSlots bounds how far Phase 1 may run ahead: a batch is admitted only
+	// once an earlier batch has been committed, so Phase 1 cannot occupy every
+	// LLM slot while nothing reaches a commit.
+	batchSlots := make(chan struct{}, max(1, pool.limit()))
 	batchJobs := make(chan int)
-	var partitioners sync.WaitGroup
+	var workers sync.WaitGroup
 	for range max(1, min(pool.limit(), len(batches))) {
-		partitioners.Add(1)
+		workers.Add(1)
 		go func() {
-			defer partitioners.Done()
+			defer workers.Done()
 			for index := range batchJobs {
-				groups, usage, err := partitionBatch(
-					ctx, pool, resources, batches[index], snapshot.Digests,
+				outcomes[index] <- service.planBatch(
+					ctx, pool, resources, progress, batches[index], snapshot,
 				)
-				batchResults <- phaseRunResult[[]semanticGroup]{value: groups, usage: usage, err: err}
 			}
 		}()
 	}
 	go func() {
 		defer close(batchJobs)
 		for index := range batches {
+			batchSlots <- struct{}{}
 			batchJobs <- index
 		}
 	}()
-	go func() {
-		partitioners.Wait()
-		close(batchResults)
-	}()
-	var groups []semanticGroup
+
 	var failures []error
-	for batch := range batchResults {
-		result.usage.Add(batch.usage)
-		progress.finishBatch(batch.usage)
-		if batch.err != nil {
-			failures = append(failures, fmt.Errorf("phase 1: %w", batch.err))
-			continue
+	for index := range batches {
+		outcome := <-outcomes[index]
+		result.usage.Add(outcome.usage)
+		if outcome.failure != nil {
+			failures = append(failures, outcome.failure)
 		}
-		groups = append(groups, batch.value...)
-	}
-	slices.SortFunc(groups, compareSemanticGroups)
-	progress.expectGroups(len(groups))
-
-	planResults := make([]chan phaseRunResult[groupPlan], len(groups))
-	for index := range groups {
-		planResults[index] = make(chan phaseRunResult[groupPlan], 1)
-	}
-	planJobs := make(chan int)
-	for range max(1, min(pool.limit(), len(groups))) {
-		go func() {
-			for index := range planJobs {
-				planResults[index] <- service.planGroup(
-					ctx, pool, resources, groups[index], snapshot.Heads,
+		for _, groupResult := range outcome.groups {
+			planned := <-groupResult
+			result.usage.Add(planned.usage)
+			progress.finishGroup(planned.usage)
+			if planned.err != nil {
+				failures = append(failures, planned.err)
+				continue
+			}
+			originalPlan := planned.value
+			plan := originalPlan
+			committed := false
+			var groupFailure error
+			for attempt := 0; attempt < 2; attempt++ {
+				changes, applyErr := commitGroupPlan(
+					ctx, service.Repository, resources, plan, snapshot.Records,
 				)
-			}
-		}()
-	}
-	go func() {
-		defer close(planJobs)
-		for index := range groups {
-			planJobs <- index
-		}
-	}()
-
-	for _, planResult := range planResults {
-		planned := <-planResult
-		result.usage.Add(planned.usage)
-		progress.finishGroup(planned.usage)
-		if planned.err != nil {
-			failures = append(failures, planned.err)
-			continue
-		}
-		originalPlan := planned.value
-		plan := originalPlan
-		committed := false
-		var groupFailure error
-		for attempt := 0; attempt < 2; attempt++ {
-			changes, applyErr := commitGroupPlan(
-				ctx, service.Repository, resources, plan, snapshot.Records,
-			)
-			if !errors.Is(applyErr, errPhase3TargetChanged) {
-				if applyErr == nil {
-					for id, record := range changes {
-						snapshot.Records[id] = record
+				if !errors.Is(applyErr, errPhase3TargetChanged) {
+					if applyErr == nil {
+						for id, record := range changes {
+							snapshot.Records[id] = record
+						}
+						progress.commitGroup(agent.Usage{})
+						committed = true
+						result.changed = true
+					} else {
+						groupFailure = applyErr
 					}
-					progress.commitGroup(agent.Usage{})
-					committed = true
-					result.changed = true
-				} else {
-					groupFailure = applyErr
+					break
 				}
-				break
+				if attempt == 1 {
+					groupFailure = errPhase3TargetChanged
+					break
+				}
+				replanned, replanUsage, replanErr := evaluatePhase3(
+					ctx, pool, service.Candidates, resources, originalPlan,
+					domain.KnowledgeHeadsBySubject(snapshot.Records, snapshot.Subject),
+				)
+				result.usage.Add(replanUsage)
+				progress.addUsage(replanUsage)
+				if replanErr != nil {
+					groupFailure = fmt.Errorf("phase 3 reevaluation: %w", replanErr)
+					break
+				}
+				plan = replanned
 			}
-			if attempt == 1 {
-				groupFailure = errPhase3TargetChanged
-				break
+			if !committed && groupFailure != nil {
+				failures = append(failures, groupFailure)
 			}
-			replanned, replanUsage, replanErr := evaluatePhase3(
-				ctx, pool, service.Candidates, resources, originalPlan,
-				domain.KnowledgeHeadsBySubject(snapshot.Records, snapshot.Subject),
-			)
-			result.usage.Add(replanUsage)
-			progress.addUsage(replanUsage)
-			if replanErr != nil {
-				groupFailure = fmt.Errorf("phase 3 reevaluation: %w", replanErr)
-				break
-			}
-			plan = replanned
 		}
-		if !committed && groupFailure != nil {
-			failures = append(failures, groupFailure)
-		}
+		progress.finishBatch()
+		<-batchSlots
 	}
+	workers.Wait()
 	result.err = errors.Join(failures...)
 	return result
 }
@@ -465,6 +446,42 @@ func (service Service) planGroup(
 		err = fmt.Errorf("phase 3: %w", err)
 	}
 	return phaseRunResult[groupPlan]{value: plan, usage: phase2Usage, err: err}
+}
+
+type batchPlans struct {
+	usage   agent.Usage
+	failure error
+	groups  []chan phaseRunResult[groupPlan]
+}
+
+// planBatch runs Phase 1 for one batch and then starts Phase 2 and Phase 3 for
+// every semantic group that batch produced. Groups run concurrently, and their
+// results reach the caller in stable-key order so commits stay ordered.
+func (service Service) planBatch(
+	ctx context.Context,
+	pool llmWorkerPool,
+	resources promptResources,
+	progress *brewProgress,
+	batch []domain.KnowledgeRecord,
+	snapshot SubjectSnapshot,
+) batchPlans {
+	groups, usage, err := partitionBatch(ctx, pool, resources, batch, snapshot.Digests)
+	progress.addUsage(usage)
+	if err != nil {
+		return batchPlans{usage: usage, failure: fmt.Errorf("phase 1: %w", err)}
+	}
+	slices.SortFunc(groups, compareSemanticGroups)
+	progress.expectGroups(len(groups))
+	planned := make([]chan phaseRunResult[groupPlan], len(groups))
+	for position := range groups {
+		planned[position] = make(chan phaseRunResult[groupPlan], 1)
+		go func() {
+			planned[position] <- service.planGroup(
+				ctx, pool, resources, groups[position], snapshot.Heads,
+			)
+		}()
+	}
+	return batchPlans{usage: usage, groups: planned}
 }
 
 func compareSemanticGroups(left, right semanticGroup) int {

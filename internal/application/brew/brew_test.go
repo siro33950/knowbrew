@@ -1443,3 +1443,315 @@ func TestBrewProgressCountsBatchesAndGroupsNotSubjects(t *testing.T) {
 		}
 	}
 }
+
+type blockingBatchRunner struct {
+	blockedIDs    []string
+	blockedOnce   sync.Once
+	blockedActive chan struct{}
+	release       chan struct{}
+}
+
+func (runner *blockingBatchRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	_ string,
+	prompt string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		blocked := false
+		groups := make([]map[string][]string, 0)
+		for _, id := range runner.blockedIDs {
+			if strings.Contains(prompt, `"id": "`+id+`"`) {
+				blocked = true
+			}
+		}
+		if blocked {
+			runner.blockedOnce.Do(func() { close(runner.blockedActive) })
+			<-runner.release
+		}
+		for _, id := range knowledgeIDsInPrompt(prompt) {
+			groups = append(groups, map[string][]string{"knowledge_ids": {id}})
+		}
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return agent.RunResult{Output: output}, err
+	case agent.TaskBrewRelate:
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+}
+
+func knowledgeIDsInPrompt(prompt string) []string {
+	var ids []string
+	for _, line := range strings.Split(prompt, "\n") {
+		trimmed := strings.TrimSpace(line)
+		prefix := `"id": "`
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		rest := trimmed[len(prefix):]
+		end := strings.Index(rest, `"`)
+		if end < 0 {
+			continue
+		}
+		ids = append(ids, rest[:end])
+	}
+	return ids
+}
+
+func TestBrewCommitsEarlyBatchWhileLaterBatchIsStillPartitioning(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	ids := []string{"kn-1", "kn-2", "kn-3", "kn-4"}
+	for index, id := range ids {
+		seedKnowledge(
+			t, dataStore, repository, id, "knowbrew", "Fact "+id+".",
+			base.Add(time.Duration(index)*time.Minute), false,
+		)
+	}
+	runner := &blockingBatchRunner{
+		blockedIDs:    []string{"kn-3", "kn-4"},
+		blockedActive: make(chan struct{}),
+		release:       make(chan struct{}),
+	}
+	service := Service{
+		Settings:   Settings{Concurrency: 4, BatchSize: 2},
+		Repository: repository, Runner: runner,
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.Run(context.Background())
+		done <- err
+	}()
+	select {
+	case <-runner.blockedActive:
+	case <-time.After(5 * time.Second):
+		close(runner.release)
+		<-done
+		t.Fatal("the later batch never started partitioning")
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		organized := 0
+		for _, id := range []string{"kn-1", "kn-2"} {
+			file, err := dataStore.FindKnowledge(id)
+			if err != nil {
+				close(runner.release)
+				<-done
+				t.Fatal(err)
+			}
+			if file.Knowledge.OrganizedAt != nil {
+				organized++
+			}
+		}
+		if organized == 2 {
+			break
+		}
+		select {
+		case <-deadline:
+			close(runner.release)
+			<-done
+			t.Fatal("the first batch was not committed while a later batch was partitioning")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	close(runner.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		file, err := dataStore.FindKnowledge(id)
+		if err != nil || file.Knowledge.OrganizedAt == nil {
+			t.Fatalf("%s = %#v, error = %v", id, file.Knowledge, err)
+		}
+	}
+}
+
+type phase3BlockingRunner struct {
+	relateActive chan struct{}
+	relateOnce   sync.Once
+	release      chan struct{}
+}
+
+func (runner *phase3BlockingRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	_ string,
+	prompt string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		groups := make([]map[string][]string, 0)
+		for _, id := range knowledgeIDsInPrompt(prompt) {
+			groups = append(groups, map[string][]string{"knowledge_ids": {id}})
+		}
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return agent.RunResult{Output: output}, err
+	case agent.TaskBrewRelate:
+		runner.relateOnce.Do(func() { close(runner.relateActive) })
+		<-runner.release
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+}
+
+func TestBrewCountsABatchOnlyAfterItsGroupsAreCommitted(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	head := seedKnowledge(
+		t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true,
+	)
+	for index, id := range []string{"kn-1", "kn-2"} {
+		seedKnowledge(
+			t, dataStore, repository, id, "knowbrew", "Fact "+id+".",
+			base.Add(time.Duration(index+1)*time.Minute), false,
+		)
+	}
+	display := &recordingProgress{}
+	runner := &phase3BlockingRunner{
+		relateActive: make(chan struct{}), release: make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := (Service{
+			Settings:   Settings{Concurrency: 2, BatchSize: 2},
+			Repository: repository, Runner: runner, Progress: display,
+			Candidates: &fixedCandidateFinder{results: map[string][]string{
+				"knowbrew": {head.Knowledge.ID},
+			}},
+		}).Run(context.Background())
+		done <- err
+	}()
+	select {
+	case <-runner.relateActive:
+	case <-time.After(5 * time.Second):
+		close(runner.release)
+		<-done
+		t.Fatal("phase 3 never started")
+	}
+	// Phase 1 for the only batch has finished, but nothing is committed yet.
+	for _, line := range display.snapshot() {
+		if strings.Contains(line, "1/1 batches") {
+			t.Fatalf("a batch was counted before its groups were committed: %q", line)
+		}
+	}
+	close(runner.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var final string
+	for _, line := range display.snapshot() {
+		if strings.HasPrefix(line, "Brewing · ") && strings.Contains(line, "batches") {
+			final = line
+		}
+	}
+	for _, want := range []string{"1/1 batches", "2/2 groups", "2 committed"} {
+		if !strings.Contains(final, want) {
+			t.Fatalf("progress %q does not report %q", final, want)
+		}
+	}
+}
+
+type lookaheadRunner struct {
+	mu           sync.Mutex
+	phase1Calls  int
+	relateActive chan struct{}
+	relateOnce   sync.Once
+	release      chan struct{}
+}
+
+func (runner *lookaheadRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	_ string,
+	prompt string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		runner.mu.Lock()
+		runner.phase1Calls++
+		runner.mu.Unlock()
+		groups := make([]map[string][]string, 0)
+		for _, id := range knowledgeIDsInPrompt(prompt) {
+			groups = append(groups, map[string][]string{"knowledge_ids": {id}})
+		}
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return agent.RunResult{Output: output}, err
+	case agent.TaskBrewRelate:
+		runner.relateOnce.Do(func() { close(runner.relateActive) })
+		<-runner.release
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+}
+
+func TestBrewStopsPhaseOneFromRunningAheadOfCommits(t *testing.T) {
+	const concurrency = 2
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	head := seedKnowledge(
+		t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true,
+	)
+	for index := range 10 {
+		seedKnowledge(
+			t, dataStore, repository, fmt.Sprintf("kn-%d", index+1), "knowbrew",
+			fmt.Sprintf("Fact %d.", index+1),
+			base.Add(time.Duration(index+1)*time.Minute), false,
+		)
+	}
+	runner := &lookaheadRunner{
+		relateActive: make(chan struct{}), release: make(chan struct{}),
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := (Service{
+			Settings:   Settings{Concurrency: concurrency, BatchSize: 1},
+			Repository: repository, Runner: runner,
+			Candidates: &fixedCandidateFinder{results: map[string][]string{
+				"knowbrew": {head.Knowledge.ID},
+			}},
+		}).Run(context.Background())
+		done <- err
+	}()
+	select {
+	case <-runner.relateActive:
+	case <-time.After(5 * time.Second):
+		close(runner.release)
+		<-done
+		t.Fatal("phase 3 never started")
+	}
+	// Nothing can commit while Phase 3 is blocked, so Phase 1 must stall at the
+	// admission limit instead of partitioning all ten batches.
+	time.Sleep(200 * time.Millisecond)
+	runner.mu.Lock()
+	calls := runner.phase1Calls
+	runner.mu.Unlock()
+	if calls > concurrency {
+		close(runner.release)
+		<-done
+		t.Fatalf("phase 1 ran ahead of commits: %d calls for %d slots", calls, concurrency)
+	}
+	close(runner.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	runner.mu.Lock()
+	calls = runner.phase1Calls
+	runner.mu.Unlock()
+	if calls != 10 {
+		t.Fatalf("phase 1 calls = %d, want one per batch", calls)
+	}
+}
