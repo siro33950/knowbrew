@@ -67,6 +67,10 @@ func (pool llmWorkerPool) Run(
 	return pool.runner.Run(ctx, task, key, prompt)
 }
 
+func (pool llmWorkerPool) limit() int {
+	return cap(pool.slots)
+}
+
 func (service Service) Run(ctx context.Context) (Summary, error) {
 	return service.RunWithOptions(ctx, Options{})
 }
@@ -240,21 +244,33 @@ func (service Service) processSubject(
 		return result
 	}
 
-	batchCount := (len(snapshot.Inputs) + batchSize - 1) / batchSize
-	batchResults := make(chan phaseRunResult[[]semanticGroup], batchCount)
-	var batches sync.WaitGroup
+	batches := make([][]domain.KnowledgeRecord, 0, (len(snapshot.Inputs)+batchSize-1)/batchSize)
 	for start := 0; start < len(snapshot.Inputs); start += batchSize {
-		end := min(start+batchSize, len(snapshot.Inputs))
-		batch := append([]domain.KnowledgeRecord(nil), snapshot.Inputs[start:end]...)
-		batches.Add(1)
+		batches = append(batches, snapshot.Inputs[start:min(start+batchSize, len(snapshot.Inputs))])
+	}
+	batchResults := make(chan phaseRunResult[[]semanticGroup], len(batches))
+	batchJobs := make(chan int)
+	var partitioners sync.WaitGroup
+	for range max(1, min(pool.limit(), len(batches))) {
+		partitioners.Add(1)
 		go func() {
-			defer batches.Done()
-			groups, usage, err := partitionBatch(ctx, pool, resources, batch, snapshot.Digests)
-			batchResults <- phaseRunResult[[]semanticGroup]{value: groups, usage: usage, err: err}
+			defer partitioners.Done()
+			for index := range batchJobs {
+				groups, usage, err := partitionBatch(
+					ctx, pool, resources, batches[index], snapshot.Digests,
+				)
+				batchResults <- phaseRunResult[[]semanticGroup]{value: groups, usage: usage, err: err}
+			}
 		}()
 	}
 	go func() {
-		batches.Wait()
+		defer close(batchJobs)
+		for index := range batches {
+			batchJobs <- index
+		}
+	}()
+	go func() {
+		partitioners.Wait()
 		close(batchResults)
 	}()
 	var groups []semanticGroup
@@ -270,26 +286,25 @@ func (service Service) processSubject(
 	slices.SortFunc(groups, compareSemanticGroups)
 
 	planResults := make([]chan phaseRunResult[groupPlan], len(groups))
-	for index, group := range groups {
+	for index := range groups {
 		planResults[index] = make(chan phaseRunResult[groupPlan], 1)
+	}
+	planJobs := make(chan int)
+	for range max(1, min(pool.limit(), len(groups))) {
 		go func() {
-			base, phase2Usage, err := buildPhase2Plan(ctx, pool, resources, group)
-			if err != nil {
-				planResults[index] <- phaseRunResult[groupPlan]{
-					usage: phase2Usage, err: fmt.Errorf("phase 2: %w", err),
-				}
-				return
+			for index := range planJobs {
+				planResults[index] <- service.planGroup(
+					ctx, pool, resources, groups[index], snapshot.Heads,
+				)
 			}
-			plan, phase3Usage, err := evaluatePhase3(
-				ctx, pool, service.Candidates, resources, base, snapshot.Heads,
-			)
-			phase2Usage.Add(phase3Usage)
-			if err != nil {
-				err = fmt.Errorf("phase 3: %w", err)
-			}
-			planResults[index] <- phaseRunResult[groupPlan]{value: plan, usage: phase2Usage, err: err}
 		}()
 	}
+	go func() {
+		defer close(planJobs)
+		for index := range groups {
+			planJobs <- index
+		}
+	}()
 
 	for _, planResult := range planResults {
 		planned := <-planResult
@@ -339,6 +354,30 @@ func (service Service) processSubject(
 	}
 	result.err = errors.Join(failures...)
 	return result
+}
+
+// planGroup keeps one semantic group on one worker for Phase 2 and Phase 3.
+func (service Service) planGroup(
+	ctx context.Context,
+	pool llmWorkerPool,
+	resources promptResources,
+	group semanticGroup,
+	heads []domain.KnowledgeRecord,
+) phaseRunResult[groupPlan] {
+	base, phase2Usage, err := buildPhase2Plan(ctx, pool, resources, group)
+	if err != nil {
+		return phaseRunResult[groupPlan]{
+			usage: phase2Usage, err: fmt.Errorf("phase 2: %w", err),
+		}
+	}
+	plan, phase3Usage, err := evaluatePhase3(
+		ctx, pool, service.Candidates, resources, base, heads,
+	)
+	phase2Usage.Add(phase3Usage)
+	if err != nil {
+		err = fmt.Errorf("phase 3: %w", err)
+	}
+	return phaseRunResult[groupPlan]{value: plan, usage: phase2Usage, err: err}
 }
 
 func compareSemanticGroups(left, right semanticGroup) int {
