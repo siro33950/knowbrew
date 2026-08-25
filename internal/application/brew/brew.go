@@ -202,7 +202,13 @@ func (service Service) RunWithOptions(ctx context.Context, options Options) (Sum
 	if err != nil {
 		return summary, err
 	}
-	allSubjects := pendingSubjects(documents)
+	subjectMasters, masterWarnings, err := service.Repository.LoadMasters("subjects")
+	diagnostic.Add(&summary.Warnings, display, masterWarnings...)
+	if err != nil {
+		return summary, err
+	}
+	allSubjects, undefined := partitionDefinedSubjects(documents, subjectMasters)
+	diagnostic.Add(&summary.Warnings, display, undefined...)
 	selected := allSubjects
 	if options.Max > 0 && len(selected) > options.Max {
 		selected = selected[:options.Max]
@@ -491,23 +497,49 @@ func compareSemanticGroups(left, right semanticGroup) int {
 	return strings.Compare(left.StableKey, right.StableKey)
 }
 
-func pendingSubjects(documents []KnowledgeDocument) []string {
-	seen := make(map[string]struct{})
+// partitionDefinedSubjects keeps Subjects that masters/subjects still defines and
+// reports the rest. Brew would otherwise select an undefined Subject, spend every
+// phase on it, and only fail inside the commit where the Domain validates it.
+func partitionDefinedSubjects(
+	documents []KnowledgeDocument,
+	subjects []domain.MasterEntry,
+) ([]string, []diagnostic.Warning) {
+	defined := make(map[string]struct{}, len(subjects))
+	for _, entry := range subjects {
+		defined[domain.MasterName(entry.Name)] = struct{}{}
+	}
+	pending := make(map[string]int)
 	for _, document := range documents {
 		if document.Knowledge.OrganizedAt != nil {
 			continue
 		}
-		subject := domain.MasterName(document.Knowledge.Subject)
-		if subject != "" {
-			seen[subject] = struct{}{}
+		if subject := domain.MasterName(document.Knowledge.Subject); subject != "" {
+			pending[subject]++
 		}
 	}
-	result := make([]string, 0, len(seen))
-	for subject := range seen {
-		result = append(result, subject)
+	names := make([]string, 0, len(pending))
+	for subject := range pending {
+		names = append(names, subject)
 	}
-	slices.Sort(result)
-	return result
+	slices.Sort(names)
+	kept := make([]string, 0, len(names))
+	var warnings []diagnostic.Warning
+	for _, subject := range names {
+		if _, exists := defined[subject]; exists {
+			kept = append(kept, subject)
+			continue
+		}
+		reason := fmt.Sprintf(
+			"subject is not defined in masters/subjects; %d unorganized Knowledge skipped",
+			pending[subject],
+		)
+		warnings = append(warnings, diagnostic.Warning{
+			Message: fmt.Sprintf("skipped: %s: %s", subject, reason),
+			Path:    subject,
+			Reason:  reason,
+		})
+	}
+	return kept, warnings
 }
 
 func withKnowledgeTypes(ctx context.Context, dataStore Repository) (context.Context, error) {

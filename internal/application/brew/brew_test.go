@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -436,8 +438,60 @@ func TestB012SubjectlessKnowledgeIsNotSelected(t *testing.T) {
 		{Knowledge: domain.Knowledge{ID: "kn-subjectless"}},
 		{Knowledge: domain.Knowledge{ID: "kn-subject", Subject: "knowbrew"}},
 	}
-	if got := pendingSubjects(documents); len(got) != 1 || got[0] != "knowbrew" {
+	masters := []domain.MasterEntry{{Name: "knowbrew"}}
+	got, warnings := partitionDefinedSubjects(documents, masters)
+	if len(got) != 1 || got[0] != "knowbrew" {
 		t.Fatalf("subjects = %#v", got)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %#v", warnings)
+	}
+}
+
+func TestIssue22BrewSkipsSubjectsMissingFromMastersWithoutSpendingAPhase(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew", "retired")
+	base := time.Now().UTC()
+	kept := seedKnowledge(
+		t, dataStore, repository, "kn-kept", "knowbrew", "Kept fact.", base, false,
+	)
+	skipped := seedKnowledge(
+		t, dataStore, repository, "kn-skipped", "retired", "Retired fact.",
+		base.Add(time.Minute), false,
+	)
+	if err := os.Remove(filepath.Join(root, "masters", "subjects", "retired.md")); err != nil {
+		t.Fatal(err)
+	}
+	runner := &batchRecordingRunner{ids: []string{kept.Knowledge.ID}}
+	summary, err := (Service{Repository: repository, Runner: runner}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.SubjectsSelected != 1 || summary.SubjectsFailed != 0 {
+		t.Fatalf("summary = %#v", summary)
+	}
+	var reported bool
+	for _, warning := range summary.Warnings {
+		if warning.Path == "retired" &&
+			strings.Contains(warning.Reason, "not defined in masters/subjects") &&
+			strings.Contains(warning.Reason, "1 unorganized Knowledge skipped") {
+			reported = true
+		}
+	}
+	if !reported {
+		t.Fatalf("warnings = %#v", summary.Warnings)
+	}
+	retained, err := dataStore.FindKnowledge(skipped.Knowledge.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained.Knowledge.OrganizedAt != nil ||
+		domain.MasterName(retained.Knowledge.Subject) != "retired" {
+		t.Fatalf("skipped input = %#v", retained.Knowledge)
+	}
+	organized, err := dataStore.FindKnowledge(kept.Knowledge.ID)
+	if err != nil || organized.Knowledge.OrganizedAt == nil {
+		t.Fatalf("kept input = %#v, error = %v", organized.Knowledge, err)
 	}
 }
 
