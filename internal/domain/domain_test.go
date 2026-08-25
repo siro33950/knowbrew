@@ -243,6 +243,51 @@ func TestOrganizeRejectsConflictBetweenKnowledgeFromTheSameFeedstock(t *testing.
 	}
 }
 
+func TestResolveOrganizedCompositeAgainstExistingHeadKeepsNewerCompositeBody(t *testing.T) {
+	base := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
+	organizedAt := base
+	candidate := organizedRecord("kn-candidate", "Older existing fact.", base, organizedAt)
+	first := unorganizedRecord("kn-first", "First part.", base.Add(time.Minute))
+	second := unorganizedRecord("kn-second", "Second part.", base.Add(2*time.Minute))
+	records := recordsByID(candidate, first, second)
+	phase2, err := OrganizeKnowledge(
+		[]KnowledgeRecord{first, second}, records,
+		[]OrganizationAction{
+			{KnowledgeID: first.Knowledge.ID, Resolution: Resolution{Kind: ResolutionNew}},
+			{KnowledgeID: second.Knowledge.ID, Resolution: Resolution{
+				Kind: ResolutionComplements, KnowledgeIDs: []string{first.Knowledge.ID},
+				Draft: &KnowledgeDraft{
+					Type: "property", Subject: "knowbrew", Statement: "Complete newer fact.",
+				},
+			}},
+		},
+		testVocabulary(), sequenceIDs("kn-composite"), base.Add(time.Hour),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, record := range phase2.Changed {
+		records[id] = record
+	}
+	resolved, err := ResolveOrganizedKnowledge(
+		"kn-composite",
+		records,
+		Resolution{Kind: ResolutionConflicts, KnowledgeIDs: []string{"kn-candidate"}},
+		testVocabulary(), sequenceIDs(), base.Add(2*time.Hour),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	composite := resolved.Changed["kn-composite"]
+	if composite.Statement != "Complete newer fact." ||
+		!slices.Contains(composite.Knowledge.Supersedes, "kn-candidate") {
+		t.Fatalf("composite = %#v", composite)
+	}
+	if resolved.Changed["kn-candidate"].Knowledge.SupersededBy != "kn-composite" {
+		t.Fatalf("candidate = %#v", resolved.Changed["kn-candidate"])
+	}
+}
+
 func TestOrganizeUsesChronologicalInputsRegardlessOfActionOrder(t *testing.T) {
 	base := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
 	first := unorganizedRecord("kn-first", "First fact.", base)

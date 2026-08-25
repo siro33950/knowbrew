@@ -287,9 +287,6 @@ func toolSystemPrompt(task Task) string {
 	if task == TaskExtract {
 		return "Extract independently maintainable Knowledge drafts from only the supplied dialogue and context. Return only the required structured result. Never call tools or edit files."
 	}
-	if task == TaskBrew {
-		return "Organize every supplied unorganized Knowledge input against the complete supplied Subject snapshot. Return exactly one action per input. Never call tools or edit files."
-	}
 	if task == TaskBrewGroup {
 		return "Partition every supplied unorganized Knowledge ID into exactly one semantic group. Return only the required structured result. Never call tools or edit files."
 	}

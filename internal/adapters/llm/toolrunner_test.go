@@ -59,7 +59,7 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 		t.Fatalf("draw schemas = %#v", drawSchemas)
 	}
 	for _, task := range []Task{
-		TaskExtract, TaskBrew, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
+		TaskExtract, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
 	} {
 		if schemas := schemaNames(toolSchemas(task, testKnowledgeTypes)); len(schemas) != 0 {
 			t.Fatalf("%s schemas = %#v, want no tools", task, schemas)
@@ -78,14 +78,6 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 			t.Fatalf("%s result schema exposes the wrong reference field: %s", task, encoded)
 		}
 	}
-	encoded, err := json.Marshal(resultSchema(TaskBrew, testKnowledgeTypes, nil))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(encoded), `"actions"`) || !strings.Contains(string(encoded), `"discard"`) {
-		t.Fatalf("brew result schema = %s", encoded)
-	}
-
 	drawResult := resultSchema(TaskDraw, []string{"observation", "guideline"}, nil)
 	properties := drawResult["properties"].(map[string]any)
 	items := properties["types"].(map[string]any)["items"].(map[string]any)
@@ -104,39 +96,6 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 		}
 	}
 
-	brewResult := resultSchema(TaskBrew, nil, nil)
-	brewRequired := brewResult["required"].([]string)
-	brewProperties := brewResult["properties"].(map[string]any)
-	if !reflect.DeepEqual(brewRequired, []string{"actions"}) || brewProperties["actions"] == nil {
-		t.Fatalf("brew result schema = %#v", brewResult)
-	}
-	brewPrompt := toolSystemPrompt(TaskBrew)
-	for _, required := range []string{"Organize every supplied", "exactly one action", "Never call tools"} {
-		if !strings.Contains(brewPrompt, required) {
-			t.Fatalf("brew system prompt does not contain %q: %s", required, brewPrompt)
-		}
-	}
-
-	encodedActions, err := json.Marshal(brewResult)
-	if err != nil {
-		t.Fatal(err)
-	}
-	text := string(encodedActions)
-	for _, field := range []string{"actions", "knowledge_id", "resolution", "knowledge_ids"} {
-		if !strings.Contains(text, `"`+field+`"`) {
-			t.Fatalf("action schema missing %q: %s", field, text)
-		}
-	}
-	for _, kind := range []string{"discard", "new", "equivalent", "complements", "conflicts"} {
-		if !strings.Contains(text, `"`+kind+`"`) {
-			t.Fatalf("action schema missing resolution %q: %s", kind, text)
-		}
-	}
-	for _, forbidden := range []string{"verification", "corrected_assertion", "assertion_id"} {
-		if strings.Contains(text, `"`+forbidden+`"`) {
-			t.Fatalf("structured decision exposes %q", forbidden)
-		}
-	}
 }
 
 func TestBrewPhaseSchemasSeparateGroupingComparisonAndRelation(t *testing.T) {
@@ -219,13 +178,13 @@ func TestInvocationEnvironmentReplacesAllInvocationScope(t *testing.T) {
 		config.InvocationTaskEnvironment + "=draw",
 	}
 	environment := invocationEnvironment(
-		base, "/current/config.toml", "feedstock-1", "invocation-1", TaskBrew,
+		base, "/current/config.toml", "feedstock-1", "invocation-1", TaskBrewGroup,
 	)
 	for _, test := range []struct{ key, want string }{
 		{config.ConfigEnvironment, "/current/config.toml"},
 		{config.InvocationFeedstockEnvironment, "feedstock-1"},
 		{config.InvocationIDEnvironment, "invocation-1"},
-		{config.InvocationTaskEnvironment, "brew"},
+		{config.InvocationTaskEnvironment, "brew_group"},
 	} {
 		var matches []string
 		for _, entry := range environment {
@@ -258,7 +217,7 @@ func TestToolRunnerUsesTaskSpecificAPIModelAndEffort(t *testing.T) {
 	}}, "/bin/knowbrew", t.TempDir(), nil)
 	runner.Client = &http.Client{Transport: transport}
 	for _, task := range []Task{
-		TaskDraw, TaskExtract, TaskBrew, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
+		TaskDraw, TaskExtract, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
 		TaskDistillSelect, TaskDistillGenerate,
 	} {
 		if _, _, err := runner.complete(context.Background(), task, nil, nil, nil); err != nil {
@@ -266,10 +225,10 @@ func TestToolRunnerUsesTaskSpecificAPIModelAndEffort(t *testing.T) {
 		}
 	}
 	if !reflect.DeepEqual(models, []string{
-		"draw-fast", "extract-quality", "brew-quality", "brew-quality", "brew-quality", "brew-quality",
+		"draw-fast", "extract-quality", "brew-quality", "brew-quality", "brew-quality",
 		"distill-quality", "distill-quality",
 	}) || !reflect.DeepEqual(efforts, []string{
-		"low", "medium", "high", "high", "high", "high", "max", "max",
+		"low", "medium", "high", "high", "high", "max", "max",
 	}) {
 		t.Fatalf("models = %#v, efforts = %#v", models, efforts)
 	}

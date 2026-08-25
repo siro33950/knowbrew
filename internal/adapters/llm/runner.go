@@ -24,7 +24,6 @@ var ErrTimeout = errors.New("LLM backend timed out")
 const (
 	TaskDraw            = agent.TaskDraw
 	TaskExtract         = agent.TaskExtract
-	TaskBrew            = agent.TaskBrew
 	TaskBrewGroup       = agent.TaskBrewGroup
 	TaskBrewCompare     = agent.TaskBrewCompare
 	TaskBrewRelate      = agent.TaskBrewRelate
@@ -241,7 +240,7 @@ func modelForTask(cfg config.Config, task Task) (string, error) {
 		return strings.TrimSpace(cfg.LLM.DrawDraftModel), nil
 	case TaskExtract:
 		return strings.TrimSpace(cfg.LLM.DrawExtractModel), nil
-	case TaskBrew, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate:
+	case TaskBrewGroup, TaskBrewCompare, TaskBrewRelate:
 		return strings.TrimSpace(cfg.LLM.BrewModel), nil
 	case TaskDistillSelect, TaskDistillGenerate:
 		return strings.TrimSpace(cfg.LLM.DistillModel), nil
@@ -256,7 +255,7 @@ func effortForTask(cfg config.Config, task Task) (string, error) {
 		return cfg.LLM.DrawDraftEffort, nil
 	case TaskExtract:
 		return cfg.LLM.DrawExtractEffort, nil
-	case TaskBrew, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate:
+	case TaskBrewGroup, TaskBrewCompare, TaskBrewRelate:
 		return cfg.LLM.BrewEffort, nil
 	case TaskDistillSelect, TaskDistillGenerate:
 		return cfg.LLM.DistillEffort, nil
@@ -361,8 +360,7 @@ func claudeAllowedTools(executable string, task Task) []string {
 }
 
 func isBrewTask(task Task) bool {
-	return task == TaskBrew || task == TaskBrewGroup ||
-		task == TaskBrewCompare || task == TaskBrewRelate
+	return task == TaskBrewGroup || task == TaskBrewCompare || task == TaskBrewRelate
 }
 
 func isReadOnlyTask(task Task) bool {

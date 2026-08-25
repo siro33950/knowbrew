@@ -25,6 +25,7 @@ type Repository interface {
 
 type Settings struct {
 	Concurrency int
+	BatchSize   int
 	Backend     string
 	Model       string
 }
@@ -62,6 +63,7 @@ type Service struct {
 	Progress    Progress
 	Claimer     Claimer
 	SearchIndex SearchIndex
+	Candidates  CandidateFinder
 }
 
 type silentProgress struct{}

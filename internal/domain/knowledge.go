@@ -348,6 +348,147 @@ func organizeKnowledgeInput(input KnowledgeRecord, now time.Time) KnowledgeRecor
 	return input
 }
 
+func ResolveOrganizedKnowledge(
+	inputID string,
+	records map[string]KnowledgeRecord,
+	resolution Resolution,
+	vocabulary Vocabulary,
+	newKnowledgeID func() string,
+	now time.Time,
+) (KnowledgeResolution, error) {
+	if now.IsZero() {
+		return KnowledgeResolution{}, errors.New("organization time is required")
+	}
+	if newKnowledgeID == nil {
+		return KnowledgeResolution{}, errors.New("knowledge ID generator is required")
+	}
+	inputID = strings.TrimSpace(inputID)
+	input, exists := records[inputID]
+	if !exists || input.Knowledge.OrganizedAt == nil {
+		return KnowledgeResolution{}, fmt.Errorf("resolution input %s is not organized", inputID)
+	}
+	subject := MasterName(input.Knowledge.Subject)
+	if err := vocabulary.ValidateSubject(subject); err != nil {
+		return KnowledgeResolution{}, err
+	}
+	if _, err := currentOrganizationTarget(records, subject, inputID); err != nil {
+		return KnowledgeResolution{}, err
+	}
+	resolution = normalizeOrganizationAction(OrganizationAction{Resolution: resolution}).Resolution
+	if err := validateOrganizationResolution(resolution, subject, vocabulary); err != nil {
+		return KnowledgeResolution{}, err
+	}
+	working := cloneKnowledgeRecords(records)
+	result := KnowledgeResolution{
+		Results: []ResolutionResult{{KnowledgeID: inputID}},
+		Changed: make(map[string]KnowledgeRecord),
+	}
+	item := &result.Results[0]
+	switch resolution.Kind {
+	case ResolutionNew:
+		item.Outcome = "retained"
+	case ResolutionDiscard:
+		input.Knowledge.InvalidatedAt = &now
+		input.Knowledge.Updated = now
+		input.Knowledge.Status = StatusInvalidated
+		working[inputID] = input
+		result.Changed[inputID] = input
+		item.Outcome = "discarded"
+	case ResolutionEquivalent, ResolutionComplements, ResolutionConflicts:
+		targetID := resolution.KnowledgeIDs[0]
+		if targetID == inputID {
+			return KnowledgeResolution{}, fmt.Errorf("knowledge %s cannot resolve against itself", inputID)
+		}
+		target, err := currentOrganizationTarget(working, subject, targetID)
+		if err != nil {
+			return KnowledgeResolution{}, err
+		}
+		switch resolution.Kind {
+		case ResolutionEquivalent:
+			target.Knowledge.Feedstocks = UniqueSorted(append(
+				target.Knowledge.Feedstocks, input.Knowledge.Feedstocks...,
+			))
+			target.Knowledge.Supersedes = UniqueSorted(append(
+				target.Knowledge.Supersedes, inputID,
+			))
+			target.Knowledge.Updated = now
+			working[targetID] = target
+			result.Changed[targetID] = target
+			retirePendingTarget(input, targetID, now, working, result.Changed)
+			item.KnowledgeID = targetID
+			item.Outcome = "evidence_added"
+		case ResolutionComplements:
+			mergedID := strings.TrimSpace(newKnowledgeID())
+			if err := ValidateKnowledgeID(mergedID); err != nil {
+				return KnowledgeResolution{}, err
+			}
+			if _, exists := working[mergedID]; exists {
+				return KnowledgeResolution{}, fmt.Errorf("knowledge ID %s already exists", mergedID)
+			}
+			draft := normalizeKnowledgeDraft(*resolution.Draft)
+			established := target.Established
+			if CompareFeedstocks(input.Established, established) > 0 {
+				established = input.Established
+			}
+			record := KnowledgeRecord{
+				Knowledge: Knowledge{
+					ID: mergedID, Created: now, Updated: now, EstablishedBy: established.ID,
+					Type: draft.Type, Subject: draft.Subject,
+					Feedstocks: UniqueSorted(append(
+						target.Knowledge.Feedstocks, input.Knowledge.Feedstocks...,
+					)),
+					Supersedes:  UniqueSorted([]string{targetID, inputID}),
+					OrganizedAt: &now,
+					Status:      StatusPending,
+				},
+				Statement: draft.Statement, Rationale: draft.Rationale, Established: established,
+			}
+			working[mergedID] = record
+			result.Changed[mergedID] = record
+			retirePendingTarget(input, mergedID, now, working, result.Changed)
+			retirePendingTarget(target, mergedID, now, working, result.Changed)
+			item.KnowledgeID = mergedID
+			item.Outcome = "merged"
+		case ResolutionConflicts:
+			for _, feedstockID := range input.Knowledge.Feedstocks {
+				if slices.Contains(target.Knowledge.Feedstocks, feedstockID) {
+					return KnowledgeResolution{}, fmt.Errorf(
+						"conflicting Knowledge shares source feedstock %s", feedstockID,
+					)
+				}
+			}
+			compared := CompareFeedstocks(input.Established, target.Established)
+			if compared == 0 {
+				return KnowledgeResolution{}, errors.New("conflicting Knowledge has the same source turn")
+			}
+			if compared < 0 {
+				target.Knowledge.Supersedes = UniqueSorted(append(
+					target.Knowledge.Supersedes, inputID,
+				))
+				target.Knowledge.Updated = now
+				working[targetID] = target
+				result.Changed[targetID] = target
+				retirePendingTarget(input, targetID, now, working, result.Changed)
+				item.KnowledgeID = targetID
+				item.Outcome = "historical_conflict_ignored"
+				break
+			}
+			input.Knowledge.Supersedes = UniqueSorted(append(
+				input.Knowledge.Supersedes, targetID,
+			))
+			input.Knowledge.Updated = now
+			working[inputID] = input
+			result.Changed[inputID] = input
+			retirePendingTarget(target, inputID, now, working, result.Changed)
+			item.Outcome = "replaced"
+		}
+	}
+	if err := ValidateKnowledgeGraph(working); err != nil {
+		return KnowledgeResolution{}, err
+	}
+	return result, nil
+}
+
 func resolveOrganizationTarget(targets map[string]string, id string) (string, bool) {
 	seen := make(map[string]struct{})
 	for {

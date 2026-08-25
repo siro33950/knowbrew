@@ -13,7 +13,6 @@ type Task string
 const (
 	TaskDraw            Task = "draw"
 	TaskExtract         Task = "extract"
-	TaskBrew            Task = "brew"
 	TaskBrewGroup       Task = "brew_group"
 	TaskBrewCompare     Task = "brew_compare"
 	TaskBrewRelate      Task = "brew_relate"

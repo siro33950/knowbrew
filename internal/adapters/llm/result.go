@@ -55,13 +55,6 @@ func resultSchema(task Task, typeNames, knowledgeIDChoices []string) map[string]
 				},
 			},
 		)
-	case TaskBrew:
-		return objectSchema(
-			[]string{"actions"},
-			map[string]any{"actions": map[string]any{
-				"type": "array", "items": organizationActionSchema(typeNames),
-			}},
-		)
 	case TaskBrewGroup:
 		return objectSchema(
 			[]string{"groups"},
@@ -170,38 +163,6 @@ func knowledgeDraftSchema(typeNames []string) map[string]any {
 			"type": typeSchema(typeNames), "subject": map[string]any{"type": "string"},
 			"statement": map[string]any{"type": "string", "minLength": 1},
 			"rationale": map[string]any{"type": "string"},
-		},
-	)
-}
-
-func organizationActionSchema(typeNames []string) map[string]any {
-	null := map[string]any{"type": "null"}
-	ids := func(count int) map[string]any {
-		return map[string]any{
-			"type": "array", "minItems": count, "maxItems": count,
-			"items": map[string]any{"type": "string"},
-		}
-	}
-	resolution := func(kind string, count int, draft map[string]any) map[string]any {
-		return objectSchema(
-			[]string{"kind", "knowledge_ids", "draft"},
-			map[string]any{
-				"kind":          map[string]any{"type": "string", "enum": []string{kind}},
-				"knowledge_ids": ids(count), "draft": draft,
-			},
-		)
-	}
-	return objectSchema(
-		[]string{"knowledge_id", "resolution"},
-		map[string]any{
-			"knowledge_id": map[string]any{"type": "string"},
-			"resolution": map[string]any{"anyOf": []any{
-				resolution("discard", 0, null),
-				resolution("new", 0, null),
-				resolution("equivalent", 1, null),
-				resolution("conflicts", 1, null),
-				resolution("complements", 1, knowledgeDraftSchema(typeNames)),
-			}},
 		},
 	)
 }

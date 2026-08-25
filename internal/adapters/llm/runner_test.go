@@ -139,7 +139,7 @@ printf '%s' '{"marker":"ok"}' > "$result_path"
 				WorkDir:    root,
 			}
 
-			result, err := runner.Run(context.Background(), TaskBrew, "subject", prompt)
+			result, err := runner.Run(context.Background(), TaskBrewGroup, "subject", prompt)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -385,7 +385,7 @@ func TestClippedAPIPreservesUTF8(t *testing.T) {
 
 func TestClaudeExtractAndBrewExposeNoTools(t *testing.T) {
 	for _, task := range []Task{
-		TaskExtract, TaskBrew, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
+		TaskExtract, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
 	} {
 		if allowed := claudeAllowedTools("/bin/knowbrew", task); len(allowed) != 0 {
 			t.Fatalf("%s permissions = %#v", task, allowed)
@@ -449,7 +449,6 @@ exit 9
 	}{
 		{task: TaskDraw, wantModel: "draw-fast", wantEffort: "low"},
 		{task: TaskExtract, wantModel: "extract-quality", wantEffort: "high"},
-		{task: TaskBrew, wantModel: "brew-quality", wantEffort: "max"},
 		{task: TaskBrewGroup, wantModel: "brew-quality", wantEffort: "max"},
 		{task: TaskBrewCompare, wantModel: "brew-quality", wantEffort: "max"},
 		{task: TaskBrewRelate, wantModel: "brew-quality", wantEffort: "max"},
@@ -513,7 +512,6 @@ exit 9
 	}{
 		{task: TaskDraw, wantModel: "draw-fast", wantEffort: "low"},
 		{task: TaskExtract, wantModel: "extract-quality", wantEffort: "medium"},
-		{task: TaskBrew, wantModel: "brew-quality", wantEffort: "high"},
 		{task: TaskBrewGroup, wantModel: "brew-quality", wantEffort: "high"},
 		{task: TaskBrewCompare, wantModel: "brew-quality", wantEffort: "high"},
 		{task: TaskBrewRelate, wantModel: "brew-quality", wantEffort: "high"},

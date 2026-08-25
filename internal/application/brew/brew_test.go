@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/siro33950/knowbrew/internal/adapters/llm"
 	"github.com/siro33950/knowbrew/internal/adapters/persistence/markdownstore"
 	"github.com/siro33950/knowbrew/internal/adapters/runlock"
+	"github.com/siro33950/knowbrew/internal/application/agent"
 	"github.com/siro33950/knowbrew/internal/application/diagnostic"
 	"github.com/siro33950/knowbrew/internal/application/storage"
 	"github.com/siro33950/knowbrew/internal/domain"
@@ -29,6 +31,72 @@ type subjectRunner struct {
 	barrier chan struct{}
 }
 
+type fixedCandidateFinder struct {
+	mu      sync.Mutex
+	results map[string][]string
+	allowed map[string][]string
+}
+
+type groupConcurrencyRunner struct {
+	ids     []string
+	active  atomic.Int32
+	maximum atomic.Int32
+	barrier chan struct{}
+}
+
+func (runner *groupConcurrencyRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	_, _ string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		groups := make([]map[string][]string, 0, len(runner.ids))
+		for _, id := range runner.ids {
+			groups = append(groups, map[string][]string{"knowledge_ids": {id}})
+		}
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return agent.RunResult{Output: output}, err
+	case agent.TaskBrewRelate:
+		current := runner.active.Add(1)
+		defer runner.active.Add(-1)
+		for {
+			maximum := runner.maximum.Load()
+			if current <= maximum || runner.maximum.CompareAndSwap(maximum, current) {
+				break
+			}
+		}
+		<-runner.barrier
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+}
+
+func (finder *fixedCandidateFinder) FindCandidates(
+	_ context.Context,
+	subject,
+	_ string,
+	_ int,
+	allowed []string,
+) ([]string, error) {
+	finder.mu.Lock()
+	defer finder.mu.Unlock()
+	if finder.allowed == nil {
+		finder.allowed = make(map[string][]string)
+	}
+	finder.allowed[subject] = append([]string(nil), allowed...)
+	result := make([]string, 0, len(finder.results[subject]))
+	for _, id := range finder.results[subject] {
+		if slices.Contains(allowed, id) {
+			result = append(result, id)
+		}
+	}
+	return result, nil
+}
+
 type recordingSearchIndex struct {
 	calls int
 	err   error
@@ -42,12 +110,9 @@ func (index *recordingSearchIndex) Sync(context.Context) ([]diagnostic.Warning, 
 func (runner *subjectRunner) Run(
 	_ context.Context,
 	task llm.Task,
-	subject,
+	key,
 	prompt string,
 ) (llm.RunResult, error) {
-	if task != llm.TaskBrew {
-		return llm.RunResult{}, fmt.Errorf("task = %s", task)
-	}
 	current := runner.active.Add(1)
 	defer runner.active.Add(-1)
 	for {
@@ -61,12 +126,68 @@ func (runner *subjectRunner) Run(
 	}
 	runner.mu.Lock()
 	defer runner.mu.Unlock()
+	subject := ""
+	for candidate := range runner.outputs {
+		if strings.Contains(prompt, `"subject": "`+candidate+`"`) {
+			subject = candidate
+			break
+		}
+	}
+	if subject == "" {
+		return llm.RunResult{}, fmt.Errorf("task %s key %s has no scripted subject", task, key)
+	}
 	runner.calls++
 	if runner.prompts == nil {
 		runner.prompts = make(map[string]string)
 	}
 	runner.prompts[subject] = prompt
-	return llm.RunResult{Output: runner.outputs[subject]}, nil
+	var scripted struct {
+		Actions []domain.OrganizationAction `json:"actions"`
+	}
+	if err := json.Unmarshal(runner.outputs[subject], &scripted); err != nil {
+		return llm.RunResult{}, err
+	}
+	switch task {
+	case llm.TaskBrewGroup:
+		groups := make([]map[string][]string, 0, len(scripted.Actions))
+		for _, action := range scripted.Actions {
+			groups = append(groups, map[string][]string{"knowledge_ids": {action.KnowledgeID}})
+		}
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return llm.RunResult{Output: output}, err
+	case llm.TaskBrewCompare:
+		return llm.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","draft":null}}`,
+		)}, nil
+	case llm.TaskBrewRelate:
+		for _, action := range scripted.Actions {
+			if action.KnowledgeID != key {
+				continue
+			}
+			judgment := phaseJudgment{Draft: action.Resolution.Draft}
+			switch action.Resolution.Kind {
+			case domain.ResolutionNew:
+				judgment.Kind = phaseDifferent
+			case domain.ResolutionDiscard:
+				judgment.Kind = phaseInvalid
+			case domain.ResolutionEquivalent:
+				judgment.Kind = phaseSame
+			case domain.ResolutionComplements:
+				judgment.Kind = phasePartial
+			case domain.ResolutionConflicts:
+				judgment.Kind = phaseOpposed
+			}
+			if len(action.Resolution.KnowledgeIDs) == 1 {
+				target := action.Resolution.KnowledgeIDs[0]
+				judgment.TargetID = &target
+			}
+			output, err := json.Marshal(map[string]any{"judgment": judgment})
+			return llm.RunResult{Output: output}, err
+		}
+		return llm.RunResult{}, fmt.Errorf("task %s key %s has no scripted action", task, key)
+	default:
+		return llm.RunResult{}, fmt.Errorf("task = %s", task)
+	}
 }
 
 func TestB012SubjectlessKnowledgeIsNotSelected(t *testing.T) {
@@ -125,16 +246,22 @@ func TestB018B026B024BrewUsesStoredKnowledgeAndReportsChangedSubject(t *testing.
 	if file.Knowledge.OrganizedAt == nil {
 		t.Fatalf("knowledge = %#v", file.Knowledge)
 	}
+	runner.mu.Lock()
+	firstRunCalls := runner.calls
+	runner.mu.Unlock()
 	second, err := service.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if second.SubjectsSelected != 0 || runner.calls != 1 {
-		t.Fatalf("second = %#v, calls = %d", second, runner.calls)
+	runner.mu.Lock()
+	secondRunCalls := runner.calls
+	runner.mu.Unlock()
+	if second.SubjectsSelected != 0 || secondRunCalls != firstRunCalls {
+		t.Fatalf("second = %#v, calls = %d -> %d", second, firstRunCalls, secondRunCalls)
 	}
 }
 
-func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
+func TestB009B015BrewPromptContainsOnlyCandidateHeadsWithoutOrigins(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	base := time.Now().UTC().Add(-time.Hour)
@@ -152,7 +279,8 @@ func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
 			input.Knowledge.ID, target,
 		)),
 	}}
-	service := Service{Repository: repository, Runner: runner}
+	finder := &fixedCandidateFinder{results: map[string][]string{"knowbrew": {target}}}
+	service := Service{Repository: repository, Runner: runner, Candidates: finder}
 	if _, err := service.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -163,16 +291,22 @@ func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
 	if strings.Contains(prompt, "fs-kn-head-") {
 		t.Fatal("prompt exposes organized head feedstocks")
 	}
-	for _, required := range []string{"must not be the input itself", "share a feedstock"} {
+	for _, required := range []string{"Never select the conclusion itself", "share a feedstock"} {
 		if !strings.Contains(prompt, required) {
 			t.Fatalf("prompt is missing constraint %q", required)
 		}
 	}
-	for index := range 36 {
-		id := fmt.Sprintf("kn-head-%02d", index)
-		if !strings.Contains(prompt, id) {
-			t.Fatalf("prompt is missing %s", id)
-		}
+	if !strings.Contains(prompt, target) {
+		t.Fatalf("prompt is missing candidate %s", target)
+	}
+	if strings.Contains(prompt, "kn-head-00") {
+		t.Fatal("prompt contains a head that candidate search did not return")
+	}
+	finder.mu.Lock()
+	allowed := append([]string(nil), finder.allowed["knowbrew"]...)
+	finder.mu.Unlock()
+	if len(allowed) != 36 || !slices.Contains(allowed, target) {
+		t.Fatalf("allowed heads = %#v", allowed)
 	}
 	retained, err := dataStore.FindKnowledge(input.Knowledge.ID)
 	if err != nil {
@@ -187,34 +321,6 @@ func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
 	}
 	if len(file.Knowledge.Feedstocks) != 2 {
 		t.Fatalf("target evidence = %#v", file.Knowledge.Feedstocks)
-	}
-}
-
-func TestB015SubjectPromptOmitsOrganizedHeadOrigins(t *testing.T) {
-	root := t.TempDir()
-	dataStore, repository := newBrewStore(t, root, "knowbrew")
-	base := time.Now().UTC().Add(-time.Hour)
-	input := seedKnowledge(
-		t, dataStore, repository, "kn-input", "knowbrew", "Input fact.", base.Add(time.Minute), false,
-	)
-	head := seedKnowledge(
-		t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true,
-	)
-	head.Knowledge.Supersedes = []string{"kn-predecessor"}
-
-	prompt, _, err := subjectPrompt(repository, SubjectSnapshot{
-		Subject: "knowbrew", Inputs: []domain.KnowledgeRecord{input}, Heads: []domain.KnowledgeRecord{head},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(prompt, input.Knowledge.EstablishedBy) {
-		t.Fatalf("prompt is missing input feedstock %s", input.Knowledge.EstablishedBy)
-	}
-	for _, forbidden := range []string{head.Knowledge.EstablishedBy, `"supersedes"`, "kn-predecessor"} {
-		if strings.Contains(prompt, forbidden) {
-			t.Fatalf("prompt exposes organized head origin %q", forbidden)
-		}
 	}
 }
 
@@ -260,6 +366,49 @@ func TestB021B022SubjectsRunConcurrentlyAndRemainIsolated(t *testing.T) {
 		}
 		if file.Knowledge.OrganizedAt == nil {
 			t.Fatalf("%s was not organized", id)
+		}
+	}
+}
+
+func TestB004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	first := seedKnowledge(
+		t, dataStore, repository, "kn-first", "knowbrew", "First fact.", time.Now().UTC(), false,
+	)
+	second := seedKnowledge(
+		t, dataStore, repository, "kn-second", "knowbrew", "Second fact.", time.Now().UTC().Add(time.Minute), false,
+	)
+	barrier := make(chan struct{})
+	runner := &groupConcurrencyRunner{
+		ids: []string{first.Knowledge.ID, second.Knowledge.ID}, barrier: barrier,
+	}
+	service := Service{
+		Settings: Settings{Concurrency: 2}, Repository: repository, Runner: runner,
+		Claimer: runlock.FileClaimer{Root: root, Namespace: "subject-claims"},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.Run(context.Background())
+		done <- err
+	}()
+	deadline := time.After(5 * time.Second)
+	for runner.maximum.Load() < 2 {
+		select {
+		case <-deadline:
+			t.Fatal("one Subject did not use multiple group workers")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	close(barrier)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range runner.ids {
+		file, err := dataStore.FindKnowledge(id)
+		if err != nil || file.Knowledge.OrganizedAt == nil {
+			t.Fatalf("%s = %#v, error = %v", id, file.Knowledge, err)
 		}
 	}
 }
