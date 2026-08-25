@@ -47,9 +47,13 @@ dialogue and surrounding context to extract unorganized Knowledge. The raw
 dialogue stays in the source log and is no longer needed by later pipeline
 stages after extraction.
 
-**`brew`** organizes stored Knowledge one Subject at a time without reading the
-session logs. It compares every new claim with all current Knowledge heads for
-that Subject, then keeps, merges, replaces, or discards it.
+**`brew`** organizes stored Knowledge without reading the session logs. It
+partitions each Subject's unorganized records into bounded semantic groups,
+compares records within each group, then compares each conclusion with current
+Knowledge heads selected by full-text and vector search. Independent groups can
+use multiple LLM workers even within one Subject. Every input file remains as a
+current, superseded, or invalidated record; only a partial merge creates a new
+Knowledge record.
 
 **You approve.** Organized Knowledge remains unchecked after Brew. Check its
 `approved` property in Obsidian, or change it to `approved: true` in Markdown.
@@ -151,7 +155,10 @@ knowbrew show <feedstock-id> --raw # the original conversation
 
 Keywords go after `--`. With keywords you get relevance ranking; without them
 you get newest-first, which makes `feedstock` a readable timeline of what you
-worked on.
+worked on. Keywords of at least three characters are matched by overlapping
+three-character substrings. Multiple keywords use OR semantics, so a result can
+match any substring from any keyword; shorter keywords use literal substring
+matching.
 
 When semantic search is enabled, keyword queries run FTS5 and vector search in
 parallel and merge their ranks with reciprocal rank fusion. Knowledge vectors
@@ -252,12 +259,15 @@ draw_draft_effort = "low" # repeated classification: low is the init default
 draw_extract_effort = ""  # empty uses the backend or user default
 brew_effort = ""          # empty uses the backend or user default
 distill_effort = "high"   # document selection and synthesis
-timeout = "5m"
+timeout = "3m"
 
 [draw]
-concurrency = 5           # parallel LLM workers
+concurrency = 5           # parallel Draw and Brew LLM workers
 context_turns = 3         # earlier dialogue turns given to the extractor
 max_context_turns = 20    # bounded fallback window
+
+[brew]
+batch_size = 50           # maximum unorganized records per grouping prompt
 
 [context]
 max_tokens = 2000         # approximate token budget for injected document bodies
@@ -285,6 +295,10 @@ Draw runs two stages, and each names its own model and effort. The retired
 `knowbrew init` to rewrite them, which carries the retired values into
 `draw_draft_*` and the Brew values into `draw_extract_*`.
 
+`[draw] concurrency` is also Brew's global LLM worker limit. `[brew] batch_size`
+limits each first-phase grouping prompt and defaults to 50 when the section is
+absent from an existing configuration.
+
 Each source is one logical collection and can span multiple directories.
 `init` configures both the active and archived Codex session directories.
 Feedstocks do not store these physical paths, so moving a session between the
@@ -310,8 +324,10 @@ exit immediately inside them, preventing recursive Draws and Knowledge lookup.
 `init` offers Japanese-recommended Ruri, English-recommended Snowflake,
 quality-first Qwen3, or disabled full-text-only search. knowbrew downloads and
 pins the selected managed model and runtime under `.knowbrew/state/models/`.
-Configured managed or custom model files must be usable; knowbrew never hides a
-model error by silently falling back to text search.
+Search commands report an unusable configured model as an error. Brew instead
+records an encoder startup warning and continues candidate selection with
+full-text search only; it also continues with full-text candidates if vector
+lookup fails during the run.
 
 For a self-managed model, set `model = "custom"` and point `path` at a directory
 containing `manifest.json`. The manifest requires `id`, `backend`, `dimension`,
