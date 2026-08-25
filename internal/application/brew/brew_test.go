@@ -51,10 +51,11 @@ type crossCuttingRunner struct {
 }
 
 type batchRecordingRunner struct {
-	ids       []string
-	mu        sync.Mutex
-	groupRuns int
-	maxBatch  int
+	ids        []string
+	mu         sync.Mutex
+	groupRuns  int
+	relateRuns int
+	maxBatch   int
 }
 
 func (runner *batchRecordingRunner) Run(
@@ -78,6 +79,9 @@ func (runner *batchRecordingRunner) Run(
 		output, err := json.Marshal(map[string]any{"groups": groups})
 		return agent.RunResult{Output: output}, err
 	case agent.TaskBrewRelate:
+		runner.mu.Lock()
+		runner.relateRuns++
+		runner.mu.Unlock()
 		return agent.RunResult{Output: json.RawMessage(
 			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
 		)}, nil
@@ -473,11 +477,15 @@ func TestB021B022SubjectsRunConcurrentlyAndRemainIsolated(t *testing.T) {
 func TestB004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	head := seedKnowledge(
+		t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true,
+	)
 	first := seedKnowledge(
-		t, dataStore, repository, "kn-first", "knowbrew", "First fact.", time.Now().UTC(), false,
+		t, dataStore, repository, "kn-first", "knowbrew", "First fact.", base.Add(time.Minute), false,
 	)
 	second := seedKnowledge(
-		t, dataStore, repository, "kn-second", "knowbrew", "Second fact.", time.Now().UTC().Add(time.Minute), false,
+		t, dataStore, repository, "kn-second", "knowbrew", "Second fact.", base.Add(2*time.Minute), false,
 	)
 	barrier := make(chan struct{})
 	runner := &groupConcurrencyRunner{
@@ -486,6 +494,9 @@ func TestB004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
 	service := Service{
 		Settings: Settings{Concurrency: 2}, Repository: repository, Runner: runner,
 		Claimer: runlock.FileClaimer{Root: root, Namespace: "subject-claims"},
+		Candidates: &fixedCandidateFinder{results: map[string][]string{
+			"knowbrew": {head.Knowledge.ID},
+		}},
 	}
 	done := make(chan error, 1)
 	go func() {
@@ -548,6 +559,38 @@ func TestBrewBatchSizeBoundsEveryPhase1Prompt(t *testing.T) {
 	}
 }
 
+func TestPhase3SkipsLLMWithoutCandidatesAndOrganizesInputAsHead(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	input := seedKnowledge(
+		t, dataStore, repository, "kn-input", "knowbrew", "Fact.", time.Now().UTC(), false,
+	)
+	runner := &batchRecordingRunner{ids: []string{input.Knowledge.ID}}
+	summary, err := (Service{Repository: repository, Runner: runner}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.SubjectsProcessed != 1 || summary.SubjectsFailed != 0 {
+		t.Fatalf("summary = %#v", summary)
+	}
+	runner.mu.Lock()
+	relateRuns := runner.relateRuns
+	runner.mu.Unlock()
+	if relateRuns != 0 {
+		t.Fatalf("Phase 3 calls = %d", relateRuns)
+	}
+	file, err := dataStore.FindKnowledge(input.Knowledge.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heads := domain.KnowledgeHeadsBySubject(map[string]domain.KnowledgeRecord{
+		file.Knowledge.ID: {Knowledge: file.Knowledge},
+	}, "knowbrew")
+	if len(heads) != 1 || heads[0].Knowledge.ID != input.Knowledge.ID {
+		t.Fatalf("Knowledge = %#v", file.Knowledge)
+	}
+}
+
 func TestParallelAndSequentialBrewProduceSameRetainedKnowledgeGraph(t *testing.T) {
 	sequential := runCrossCuttingBrewScenario(t, 1)
 	parallel := runCrossCuttingBrewScenario(t, 4)
@@ -559,14 +602,23 @@ func TestParallelAndSequentialBrewProduceSameRetainedKnowledgeGraph(t *testing.T
 func TestB008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
-	input := seedKnowledge(t, dataStore, repository, "kn-discard", "knowbrew", "Temporary noise.", time.Now().UTC(), false)
+	base := time.Now().UTC()
+	head := seedKnowledge(t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true)
+	input := seedKnowledge(
+		t, dataStore, repository, "kn-discard", "knowbrew", "Temporary noise.", base.Add(time.Minute), false,
+	)
 	runner := &subjectRunner{outputs: map[string]json.RawMessage{
 		"knowbrew": json.RawMessage(fmt.Sprintf(
 			`{"actions":[{"knowledge_id":%q,"resolution":{"kind":"discard","knowledge_ids":[],"draft":null}}]}`,
 			input.Knowledge.ID,
 		)),
 	}}
-	service := Service{Repository: repository, Runner: runner}
+	service := Service{
+		Repository: repository, Runner: runner,
+		Candidates: &fixedCandidateFinder{results: map[string][]string{
+			"knowbrew": {head.Knowledge.ID},
+		}},
+	}
 
 	summary, err := service.Run(context.Background())
 	if err != nil {

@@ -29,6 +29,20 @@ type reevaluationRunner struct {
 	mu          sync.Mutex
 }
 
+type currentHeadCandidateFinder struct{}
+
+func (currentHeadCandidateFinder) FindCandidates(
+	_ context.Context,
+	_, _ string,
+	_ int,
+	allowed []string,
+) ([]string, error) {
+	if len(allowed) == 0 {
+		return nil, nil
+	}
+	return []string{allowed[0]}, nil
+}
+
 func (runner *reevaluationRunner) Run(
 	_ context.Context,
 	task agent.Task,
@@ -291,11 +305,9 @@ func TestLaterGroupReevaluatesPhase3AfterEarlierStableCommitChangesTarget(t *tes
 	runner := &reevaluationRunner{
 		first: first.Knowledge.ID, second: second.Knowledge.ID, target: target.Knowledge.ID,
 	}
-	finder := &fixedCandidateFinder{results: map[string][]string{
-		"knowbrew": {target.Knowledge.ID},
-	}}
 	summary, err := (Service{
-		Settings: Settings{Concurrency: 2}, Repository: repository, Runner: runner, Candidates: finder,
+		Settings: Settings{Concurrency: 2}, Repository: repository, Runner: runner,
+		Candidates: currentHeadCandidateFinder{},
 	}).Run(context.Background())
 	if err != nil {
 		t.Fatal(err)

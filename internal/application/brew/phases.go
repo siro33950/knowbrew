@@ -305,6 +305,9 @@ func evaluatePhase3(
 				return groupPlan{}, usage, err
 			}
 		}
+		if len(candidateIDs) == 0 {
+			continue
+		}
 		candidates := make([]domain.KnowledgeRecord, 0, len(candidateIDs))
 		seen := make(map[string]struct{}, len(candidateIDs))
 		for _, id := range candidateIDs {
