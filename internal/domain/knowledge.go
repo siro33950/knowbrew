@@ -114,7 +114,7 @@ func OrganizeKnowledge(
 	records map[string]KnowledgeRecord,
 	actions []OrganizationAction,
 	vocabulary Vocabulary,
-	newKnowledgeID func() string,
+	newKnowledgeID func(string) string,
 	now time.Time,
 ) (KnowledgeResolution, error) {
 	if now.IsZero() {
@@ -253,7 +253,7 @@ func OrganizeKnowledge(
 				item.Outcome = "evidence_added"
 			case ResolutionComplements:
 				draft := normalizeKnowledgeDraft(*resolution.Draft)
-				mergedID := strings.TrimSpace(newKnowledgeID())
+				mergedID := strings.TrimSpace(newKnowledgeID(input.Knowledge.ID))
 				if err := ValidateKnowledgeID(mergedID); err != nil {
 					return KnowledgeResolution{}, fmt.Errorf("knowledge %s: %w", input.Knowledge.ID, err)
 				}
@@ -353,7 +353,7 @@ func ResolveOrganizedKnowledge(
 	records map[string]KnowledgeRecord,
 	resolution Resolution,
 	vocabulary Vocabulary,
-	newKnowledgeID func() string,
+	newKnowledgeID func(string) string,
 	now time.Time,
 ) (KnowledgeResolution, error) {
 	if now.IsZero() {
@@ -418,7 +418,7 @@ func ResolveOrganizedKnowledge(
 			item.KnowledgeID = targetID
 			item.Outcome = "evidence_added"
 		case ResolutionComplements:
-			mergedID := strings.TrimSpace(newKnowledgeID())
+			mergedID := strings.TrimSpace(newKnowledgeID(inputID))
 			if err := ValidateKnowledgeID(mergedID); err != nil {
 				return KnowledgeResolution{}, err
 			}

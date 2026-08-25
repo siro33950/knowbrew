@@ -145,7 +145,6 @@ func commitGroupPlan(
 			}
 		}
 		actions := make([]domain.OrganizationAction, 0, len(plan.Group.Inputs))
-		generatedIDs := make([]string, 0)
 		for _, snapshotInput := range plan.Group.Inputs {
 			id := snapshotInput.Knowledge.ID
 			input, exists := records[id]
@@ -158,28 +157,15 @@ func commitGroupPlan(
 				return fmt.Errorf("organization plan omits input %s", id)
 			}
 			actions = append(actions, action)
-			if action.Resolution.Kind == domain.ResolutionComplements {
-				generatedID := plan.GeneratedIDByInput[id]
-				if generatedID == "" {
-					return fmt.Errorf("organization input %s has no merged Knowledge ID", id)
-				}
-				generatedIDs = append(generatedIDs, generatedID)
-			}
 		}
-		idIndex := 0
 		now := time.Now().UTC()
 		resolved, err := domain.OrganizeKnowledge(
 			inputs,
 			records,
 			actions,
 			resources.Vocabulary,
-			func() string {
-				if idIndex >= len(generatedIDs) {
-					return ""
-				}
-				id := generatedIDs[idIndex]
-				idIndex++
-				return id
+			func(inputID string) string {
+				return plan.GeneratedIDByInput[inputID]
 			},
 			now,
 		)
@@ -196,7 +182,7 @@ func commitGroupPlan(
 				working,
 				operation.Resolution,
 				resources.Vocabulary,
-				func() string { return generatedID },
+				func(string) string { return generatedID },
 				now,
 			)
 			if err != nil {

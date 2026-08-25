@@ -816,6 +816,85 @@ func TestB023B027OrganizationLeavesInputsAddedAfterSnapshotForNextRun(t *testing
 	}
 }
 
+func TestCommitGroupPlanMapsGeneratedKnowledgeIDByInput(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	firstHead := seedKnowledge(
+		t, dataStore, repository, "kn-first-head", "knowbrew", "First existing fact.",
+		base, true,
+	)
+	secondHead := seedKnowledge(
+		t, dataStore, repository, "kn-second-head", "knowbrew", "Second existing fact.",
+		base.Add(time.Minute), true,
+	)
+	first := seedKnowledge(
+		t, dataStore, repository, "kn-first", "knowbrew", "First addition.",
+		base.Add(2*time.Minute), false,
+	)
+	second := seedKnowledge(
+		t, dataStore, repository, "kn-second", "knowbrew", "Second addition.",
+		base.Add(3*time.Minute), false,
+	)
+	snapshot, _, err := loadSubjectSnapshot(repository, newFeedstockCache(), "knowbrew")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resources, _, err := loadPromptResources(repository, "knowbrew")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := groupPlan{
+		Group: semanticGroup{
+			Subject: "knowbrew", StableKey: first.Knowledge.ID,
+			Inputs: []domain.KnowledgeRecord{second, first}, Digests: snapshot.Digests,
+		},
+		Actions: map[string]domain.OrganizationAction{
+			first.Knowledge.ID: {
+				KnowledgeID: first.Knowledge.ID,
+				Resolution: domain.Resolution{
+					Kind: domain.ResolutionComplements, KnowledgeIDs: []string{firstHead.Knowledge.ID},
+					Draft: &domain.KnowledgeDraft{
+						Type: "property", Subject: "knowbrew", Statement: "First merged fact.",
+					},
+				},
+			},
+			second.Knowledge.ID: {
+				KnowledgeID: second.Knowledge.ID,
+				Resolution: domain.Resolution{
+					Kind: domain.ResolutionComplements, KnowledgeIDs: []string{secondHead.Knowledge.ID},
+					Draft: &domain.KnowledgeDraft{
+						Type: "property", Subject: "knowbrew", Statement: "Second merged fact.",
+					},
+				},
+			},
+		},
+		GeneratedIDByInput: map[string]string{
+			first.Knowledge.ID:  "kn-first-merged",
+			second.Knowledge.ID: "kn-second-merged",
+		},
+	}
+	if _, err := commitGroupPlan(
+		context.Background(), repository, newFeedstockCache(), resources, plan,
+	); err != nil {
+		t.Fatal(err)
+	}
+	firstMerged, err := dataStore.FindKnowledge("kn-first-merged")
+	if err != nil || !slices.Equal(
+		firstMerged.Knowledge.Supersedes,
+		domain.UniqueSorted([]string{first.Knowledge.ID, firstHead.Knowledge.ID}),
+	) {
+		t.Fatalf("first merged Knowledge = %#v, error = %v", firstMerged, err)
+	}
+	secondMerged, err := dataStore.FindKnowledge("kn-second-merged")
+	if err != nil || !slices.Equal(
+		secondMerged.Knowledge.Supersedes,
+		domain.UniqueSorted([]string{second.Knowledge.ID, secondHead.Knowledge.ID}),
+	) {
+		t.Fatalf("second merged Knowledge = %#v, error = %v", secondMerged, err)
+	}
+}
+
 func newBrewStore(t *testing.T, root string, subjects ...string) (*store.Store, Repository) {
 	t.Helper()
 	dataStore, err := store.New(root)
