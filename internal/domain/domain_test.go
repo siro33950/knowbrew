@@ -104,14 +104,14 @@ func TestOrganizeRequiresExactlyOneActionPerInput(t *testing.T) {
 	}
 	_, err := OrganizeKnowledge(inputs, recordsByID(inputs...), []OrganizationAction{{
 		KnowledgeID: "kn-first", Resolution: Resolution{Kind: ResolutionNew},
-	}}, testVocabulary(), base.Add(time.Hour))
+	}}, testVocabulary(), sequenceIDs(), base.Add(time.Hour))
 	if err == nil || !strings.Contains(err.Error(), "omits input kn-second") {
 		t.Fatalf("error = %v", err)
 	}
 	_, err = OrganizeKnowledge(inputs, recordsByID(inputs...), []OrganizationAction{
 		{KnowledgeID: "kn-first", Resolution: Resolution{Kind: ResolutionNew}},
 		{KnowledgeID: "kn-first", Resolution: Resolution{Kind: ResolutionDiscard}},
-	}, testVocabulary(), base.Add(time.Hour))
+	}, testVocabulary(), sequenceIDs(), base.Add(time.Hour))
 	if err == nil || !strings.Contains(err.Error(), "repeats input kn-first") {
 		t.Fatalf("error = %v", err)
 	}
@@ -141,7 +141,7 @@ func TestOrganizeNewEquivalentComplementAndDiscard(t *testing.T) {
 				Kind: ResolutionEquivalent, KnowledgeIDs: []string{"kn-head"},
 			}},
 		},
-		testVocabulary(), base.Add(time.Hour),
+		testVocabulary(), sequenceIDs("kn-merged"), base.Add(time.Hour),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -149,15 +149,38 @@ func TestOrganizeNewEquivalentComplementAndDiscard(t *testing.T) {
 	if resolved.Changed["kn-new"].Knowledge.OrganizedAt == nil {
 		t.Fatal("new input was not organized under its own ID")
 	}
-	merged := resolved.Changed["kn-complement"]
+	for _, id := range []string{"kn-new", "kn-equivalent", "kn-complement", "kn-discard"} {
+		if _, retained := resolved.Changed[id]; !retained {
+			t.Fatalf("input %s was not retained", id)
+		}
+	}
+	merged := resolved.Changed["kn-merged"]
 	if merged.Statement != mergedStatement || !slices.Equal(
 		merged.Knowledge.Feedstocks,
 		[]string{"fs-kn-complement", "fs-kn-equivalent", "fs-kn-head"},
 	) {
 		t.Fatalf("merged = %#v", merged)
 	}
-	if resolved.Changed["kn-head"].Knowledge.SupersededBy != "kn-complement" {
+	if merged.Knowledge.EstablishedBy != "fs-kn-complement" ||
+		!merged.Established.Timestamp.Equal(complement.Established.Timestamp) ||
+		!slices.Equal(merged.Knowledge.Supersedes, []string{"kn-complement", "kn-head"}) {
+		t.Fatalf("merged chronology = %#v", merged)
+	}
+	if resolved.Changed["kn-head"].Knowledge.SupersededBy != "kn-merged" {
 		t.Fatalf("retired head = %#v", resolved.Changed["kn-head"])
+	}
+	if retained := resolved.Changed["kn-equivalent"]; retained.Statement != equivalent.Statement ||
+		retained.Knowledge.SupersededBy != "kn-head" ||
+		!slices.Contains(resolved.Changed["kn-head"].Knowledge.Supersedes, "kn-equivalent") {
+		t.Fatalf("equivalent input = %#v", retained)
+	}
+	if retained := resolved.Changed["kn-complement"]; retained.Statement != complement.Statement ||
+		retained.Knowledge.SupersededBy != "kn-merged" {
+		t.Fatalf("complement input = %#v", retained)
+	}
+	if retained := resolved.Changed["kn-discard"]; retained.Statement != discard.Statement ||
+		retained.Knowledge.OrganizedAt == nil || retained.Knowledge.InvalidatedAt == nil {
+		t.Fatalf("discarded input = %#v", retained)
 	}
 	if !slices.Equal(resolved.Consumed, []string{
 		"kn-new", "kn-equivalent", "kn-complement", "kn-discard",
@@ -175,12 +198,14 @@ func TestOrganizeConflictsUseFeedstockChronology(t *testing.T) {
 		[]KnowledgeRecord{older}, recordsByID(head, older),
 		[]OrganizationAction{{KnowledgeID: "kn-older", Resolution: Resolution{
 			Kind: ResolutionConflicts, KnowledgeIDs: []string{"kn-head"},
-		}}}, testVocabulary(), base.Add(time.Hour),
+		}}}, testVocabulary(), sequenceIDs(), base.Add(time.Hour),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Results[0].Outcome != "historical_conflict_ignored" || len(resolved.Changed) != 0 {
+	if resolved.Results[0].Outcome != "historical_conflict_ignored" ||
+		resolved.Changed["kn-older"].Knowledge.SupersededBy != "kn-head" ||
+		!slices.Contains(resolved.Changed["kn-head"].Knowledge.Supersedes, "kn-older") {
 		t.Fatalf("older result = %#v", resolved)
 	}
 	newer := unorganizedRecord("kn-newer", "Replacement fact.", base.Add(2*time.Hour))
@@ -188,14 +213,33 @@ func TestOrganizeConflictsUseFeedstockChronology(t *testing.T) {
 		[]KnowledgeRecord{newer}, recordsByID(head, newer),
 		[]OrganizationAction{{KnowledgeID: "kn-newer", Resolution: Resolution{
 			Kind: ResolutionConflicts, KnowledgeIDs: []string{"kn-head"},
-		}}}, testVocabulary(), base.Add(3*time.Hour),
+		}}}, testVocabulary(), sequenceIDs(), base.Add(3*time.Hour),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if resolved.Changed["kn-head"].Knowledge.SupersededBy != "kn-newer" ||
-		resolved.Changed["kn-newer"].Knowledge.OrganizedAt == nil {
+		resolved.Changed["kn-newer"].Knowledge.OrganizedAt == nil ||
+		resolved.Changed["kn-newer"].Statement != newer.Statement ||
+		!slices.Contains(resolved.Changed["kn-newer"].Knowledge.Supersedes, "kn-head") {
 		t.Fatalf("newer result = %#v", resolved)
+	}
+}
+
+func TestOrganizeRejectsConflictBetweenKnowledgeFromTheSameFeedstock(t *testing.T) {
+	base := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
+	head := organizedRecord("kn-head", "Current fact.", base, base)
+	input := unorganizedRecord("kn-input", "Conflicting fact.", base.Add(time.Minute))
+	input.Knowledge.Feedstocks = append(input.Knowledge.Feedstocks, head.Knowledge.EstablishedBy)
+
+	_, err := OrganizeKnowledge(
+		[]KnowledgeRecord{input}, recordsByID(head, input),
+		[]OrganizationAction{{KnowledgeID: input.Knowledge.ID, Resolution: Resolution{
+			Kind: ResolutionConflicts, KnowledgeIDs: []string{head.Knowledge.ID},
+		}}}, testVocabulary(), sequenceIDs(), base.Add(time.Hour),
+	)
+	if err == nil || !strings.Contains(err.Error(), "shares source feedstock") {
+		t.Fatalf("error = %v", err)
 	}
 }
 
@@ -211,7 +255,7 @@ func TestOrganizeUsesChronologicalInputsRegardlessOfActionOrder(t *testing.T) {
 	}
 	resolved, err := OrganizeKnowledge(
 		[]KnowledgeRecord{second, first}, recordsByID(first, second), actions,
-		testVocabulary(), base.Add(time.Hour),
+		testVocabulary(), sequenceIDs(), base.Add(time.Hour),
 	)
 	if err != nil {
 		t.Fatal(err)
@@ -246,15 +290,15 @@ func TestOrganizeResolvesInitialHeadsAndEarlierInputsAfterPriorActions(t *testin
 				Kind: ResolutionEquivalent, KnowledgeIDs: []string{head.Knowledge.ID},
 			}},
 		},
-		testVocabulary(), base.Add(time.Hour),
+		testVocabulary(), sequenceIDs("kn-merged"), base.Add(time.Hour),
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Changed[head.Knowledge.ID].Knowledge.SupersededBy != second.Knowledge.ID {
+	if resolved.Changed[head.Knowledge.ID].Knowledge.SupersededBy != "kn-merged" {
 		t.Fatalf("head = %#v", resolved.Changed[head.Knowledge.ID])
 	}
-	if got := resolved.Changed[second.Knowledge.ID].Knowledge.Feedstocks; !slices.Equal(
+	if got := resolved.Changed["kn-merged"].Knowledge.Feedstocks; !slices.Equal(
 		got,
 		[]string{"fs-kn-first", "fs-kn-head", "fs-kn-second", "fs-kn-third"},
 	) {

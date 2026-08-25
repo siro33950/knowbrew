@@ -163,8 +163,12 @@ func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
 			t.Fatalf("prompt is missing %s", id)
 		}
 	}
-	if _, err := dataStore.FindKnowledge(input.Knowledge.ID); err == nil {
-		t.Fatal("equivalent input was not consumed")
+	retained, err := dataStore.FindKnowledge(input.Knowledge.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained.Knowledge.SupersededBy != target || retained.Knowledge.OrganizedAt == nil {
+		t.Fatalf("equivalent input = %#v", retained.Knowledge)
 	}
 	file, err := dataStore.FindKnowledge(target)
 	if err != nil {
@@ -221,7 +225,7 @@ func TestB021B022SubjectsRunConcurrentlyAndRemainIsolated(t *testing.T) {
 	}
 }
 
-func TestB025DiscardDeletesInputAtomically(t *testing.T) {
+func TestB008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	input := seedKnowledge(t, dataStore, repository, "kn-discard", "knowbrew", "Temporary noise.", time.Now().UTC(), false)
@@ -237,11 +241,17 @@ func TestB025DiscardDeletesInputAtomically(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if summary.SubjectsProcessed != 1 || len(summary.ChangedSubjects) != 0 {
+	if summary.SubjectsProcessed != 1 || len(summary.ChangedSubjects) != 1 ||
+		summary.ChangedSubjects[0] != "knowbrew" {
 		t.Fatalf("summary = %#v", summary)
 	}
-	if _, err := dataStore.FindKnowledge(input.Knowledge.ID); err == nil {
-		t.Fatal("discarded input still exists")
+	retained, err := dataStore.FindKnowledge(input.Knowledge.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if retained.Knowledge.OrganizedAt == nil || retained.Knowledge.InvalidatedAt == nil ||
+		domain.EffectiveKnowledgeStatus(retained.Knowledge) != domain.StatusInvalidated {
+		t.Fatalf("discarded input = %#v", retained.Knowledge)
 	}
 }
 

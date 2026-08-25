@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/siro33950/knowbrew/internal/application/diagnostic"
 	"github.com/siro33950/knowbrew/internal/domain"
 )
@@ -212,6 +213,7 @@ func ApplyOrganization(
 			records,
 			actions,
 			domain.NewVocabulary(types, subjects),
+			func() string { return "kn-" + uuid.NewString() },
 			time.Now().UTC(),
 		)
 		if err != nil {
