@@ -47,6 +47,92 @@ type phaseRunResult[T any] struct {
 	err   error
 }
 
+// brewProgress reports the units Brew actually executes: Phase 1 batches and
+// semantic groups. Subjects only bound selection and claims, so a Subject-level
+// line stays still for hours on a large Subject.
+type brewProgress struct {
+	display Progress
+	workers int
+
+	mu              sync.Mutex
+	usage           agent.Usage
+	batchesDone     int
+	batchesTotal    int
+	groupsDone      int
+	groupsTotal     int
+	groupsCommitted int
+}
+
+func (progress *brewProgress) expectBatches(count int) {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.batchesTotal += count
+	progress.renderLocked()
+}
+
+func (progress *brewProgress) finishBatch(usage agent.Usage) {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.batchesDone++
+	progress.usage.Add(usage)
+	progress.renderLocked()
+}
+
+func (progress *brewProgress) expectGroups(count int) {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.groupsTotal += count
+	progress.renderLocked()
+}
+
+func (progress *brewProgress) finishGroup(usage agent.Usage) {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.groupsDone++
+	progress.usage.Add(usage)
+	progress.renderLocked()
+}
+
+func (progress *brewProgress) commitGroup(usage agent.Usage) {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.groupsCommitted++
+	progress.usage.Add(usage)
+	progress.renderLocked()
+}
+
+func (progress *brewProgress) addUsage(usage agent.Usage) {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.usage.Add(usage)
+	progress.renderLocked()
+}
+
+func (progress *brewProgress) start() {
+	progress.mu.Lock()
+	defer progress.mu.Unlock()
+	progress.display.Start(progress.lineLocked())
+}
+
+func (progress *brewProgress) renderLocked() {
+	progress.display.Update(progress.lineLocked())
+}
+
+func (progress *brewProgress) lineLocked() string {
+	if progress.batchesTotal == 0 {
+		return fmt.Sprintf(
+			"Brewing · reading knowledge · %d workers · %s",
+			progress.workers, agent.FormatUsage(progress.usage),
+		)
+	}
+	return fmt.Sprintf(
+		"Brewing · %d/%d batches · %d/%d groups · %d committed · %d workers · %s",
+		progress.batchesDone, progress.batchesTotal,
+		progress.groupsDone, progress.groupsTotal, progress.groupsCommitted,
+		progress.workers, agent.FormatUsage(progress.usage),
+	)
+}
+
 type llmWorkerPool struct {
 	runner agent.Runner
 	slots  chan struct{}
@@ -138,10 +224,8 @@ func (service Service) RunWithOptions(ctx context.Context, options Options) (Sum
 	if batchSize < 1 {
 		return summary, errors.New("brew batch size must be at least 1")
 	}
-	display.Start(fmt.Sprintf(
-		"Brewing · 0/%d subjects · %d workers · %s",
-		len(selected), concurrency, agent.FormatUsage(agent.Usage{}),
-	))
+	progress := &brewProgress{display: display, workers: concurrency}
+	progress.start()
 	cache := newFeedstockCache()
 	results := make(chan subjectRunResult, len(selected))
 	pool := llmWorkerPool{runner: service.Runner, slots: make(chan struct{}, concurrency)}
@@ -150,7 +234,7 @@ func (service Service) RunWithOptions(ctx context.Context, options Options) (Sum
 		subjects.Add(1)
 		go func() {
 			defer subjects.Done()
-			results <- service.processSubject(ctx, cache, pool, subject, batchSize)
+			results <- service.processSubject(ctx, cache, pool, progress, subject, batchSize)
 		}()
 	}
 	go func() {
@@ -176,10 +260,6 @@ func (service Service) RunWithOptions(ctx context.Context, options Options) (Sum
 			summary.SubjectsProcessed++
 			display.Verbosef("Brewed %s", result.subject)
 		}
-		display.Update(fmt.Sprintf(
-			"Brewing · %d/%d subjects · %d workers · %s",
-			completed, len(selected), concurrency, agent.FormatUsage(usage),
-		))
 	}
 	slices.Sort(summary.ChangedSubjects)
 	slices.SortFunc(summary.Failures, func(left, right SubjectFailure) int {
@@ -210,6 +290,7 @@ func (service Service) processSubject(
 	ctx context.Context,
 	cache *feedstockCache,
 	pool llmWorkerPool,
+	progress *brewProgress,
 	subject string,
 	batchSize int,
 ) (result subjectRunResult) {
@@ -248,6 +329,7 @@ func (service Service) processSubject(
 	for start := 0; start < len(snapshot.Inputs); start += batchSize {
 		batches = append(batches, snapshot.Inputs[start:min(start+batchSize, len(snapshot.Inputs))])
 	}
+	progress.expectBatches(len(batches))
 	batchResults := make(chan phaseRunResult[[]semanticGroup], len(batches))
 	batchJobs := make(chan int)
 	var partitioners sync.WaitGroup
@@ -277,6 +359,7 @@ func (service Service) processSubject(
 	var failures []error
 	for batch := range batchResults {
 		result.usage.Add(batch.usage)
+		progress.finishBatch(batch.usage)
 		if batch.err != nil {
 			failures = append(failures, fmt.Errorf("phase 1: %w", batch.err))
 			continue
@@ -284,6 +367,7 @@ func (service Service) processSubject(
 		groups = append(groups, batch.value...)
 	}
 	slices.SortFunc(groups, compareSemanticGroups)
+	progress.expectGroups(len(groups))
 
 	planResults := make([]chan phaseRunResult[groupPlan], len(groups))
 	for index := range groups {
@@ -309,6 +393,7 @@ func (service Service) processSubject(
 	for _, planResult := range planResults {
 		planned := <-planResult
 		result.usage.Add(planned.usage)
+		progress.finishGroup(planned.usage)
 		if planned.err != nil {
 			failures = append(failures, planned.err)
 			continue
@@ -326,6 +411,7 @@ func (service Service) processSubject(
 					for id, record := range changes {
 						snapshot.Records[id] = record
 					}
+					progress.commitGroup(agent.Usage{})
 					committed = true
 					result.changed = true
 				} else {
@@ -342,6 +428,7 @@ func (service Service) processSubject(
 				domain.KnowledgeHeadsBySubject(snapshot.Records, snapshot.Subject),
 			)
 			result.usage.Add(replanUsage)
+			progress.addUsage(replanUsage)
 			if replanErr != nil {
 				groupFailure = fmt.Errorf("phase 3 reevaluation: %w", replanErr)
 				break

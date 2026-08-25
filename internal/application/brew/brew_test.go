@@ -1104,10 +1104,12 @@ func TestCommitGroupsDoNotRepeatFullKnowledgeScan(t *testing.T) {
 	repository := &listCountingRepository{Repository: baseRepository}
 	runner := &batchRecordingRunner{ids: ids}
 	service := Service{Repository: repository, Runner: runner}
+	pool := llmWorkerPool{runner: runner, slots: make(chan struct{}, 4)}
 	result := service.processSubject(
 		context.Background(),
 		newFeedstockCache(),
-		llmWorkerPool{runner: runner, slots: make(chan struct{}, 4)},
+		pool,
+		&brewProgress{display: silentProgress{}, workers: pool.limit()},
 		"knowbrew",
 		len(ids),
 	)
@@ -1368,4 +1370,76 @@ func logicalKnowledgeGraph(t *testing.T, repository Repository) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+type recordingProgress struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (display *recordingProgress) Write(data []byte) (int, error) { return len(data), nil }
+func (display *recordingProgress) Start(line string)              { display.record(line) }
+func (display *recordingProgress) Update(line string)             { display.record(line) }
+func (display *recordingProgress) Complete(line string)           { display.record(line) }
+func (display *recordingProgress) Errorf(string, ...any)          {}
+func (display *recordingProgress) Verbosef(string, ...any)        {}
+
+func (display *recordingProgress) record(line string) {
+	display.mu.Lock()
+	defer display.mu.Unlock()
+	display.lines = append(display.lines, line)
+}
+
+func (display *recordingProgress) snapshot() []string {
+	display.mu.Lock()
+	defer display.mu.Unlock()
+	return append([]string(nil), display.lines...)
+}
+
+func TestBrewProgressCountsBatchesAndGroupsNotSubjects(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC()
+	ids := []string{"kn-1", "kn-2", "kn-3", "kn-4", "kn-5"}
+	for index, id := range ids {
+		seedKnowledge(
+			t, dataStore, repository, id, "knowbrew", "Fact "+id+".",
+			base.Add(time.Duration(index)*time.Minute), false,
+		)
+	}
+	display := &recordingProgress{}
+	runner := &batchRecordingRunner{ids: ids}
+	summary, err := (Service{
+		Settings:   Settings{Concurrency: 3, BatchSize: 2},
+		Repository: repository, Runner: runner, Progress: display,
+	}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.SubjectsProcessed != 1 || summary.SubjectsFailed != 0 {
+		t.Fatalf("summary = %#v", summary)
+	}
+	lines := display.snapshot()
+	if len(lines) == 0 {
+		t.Fatal("no progress was reported")
+	}
+	if lines[0] != "Brewing · reading knowledge · 3 workers · "+agent.FormatUsage(agent.Usage{}) {
+		t.Fatalf("first line = %q", lines[0])
+	}
+	var final string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Brewing · ") && strings.Contains(line, "batches") {
+			final = line
+		}
+	}
+	for _, want := range []string{"3/3 batches", "5/5 groups", "5 committed", "3 workers"} {
+		if !strings.Contains(final, want) {
+			t.Fatalf("progress %q does not report %q", final, want)
+		}
+	}
+	for _, line := range lines {
+		if strings.HasPrefix(line, "Brewing · ") && strings.Contains(line, "subjects") {
+			t.Fatalf("progress line counts subjects: %q", line)
+		}
+	}
 }
