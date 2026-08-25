@@ -1228,3 +1228,55 @@ func TestReadKnowledgeToleratesLegacyTriggerKey(t *testing.T) {
 		t.Fatalf("knowledge = %#v, error = %v", knowledge, err)
 	}
 }
+
+func TestFindKnowledgeRejectsFileWhoseIdentityDiffersFromItsName(t *testing.T) {
+	dataStore, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dataStore.EnsureLayout(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	feedstock := domain.Feedstock{
+		Schema: domain.SchemaVersion, ID: "fs-identity", TurnID: "turn-identity",
+		Session:   domain.SessionRef{ID: "session"},
+		Timestamp: now, Agent: "claude",
+		Types:   []domain.KnowledgeType{"property"},
+		Summary: "Knowledge identity fixture.", DraftedAt: &now,
+	}
+	if err := dataStore.WriteFeedstock(feedstock); err != nil {
+		t.Fatal(err)
+	}
+	if err := dataStore.WriteNewKnowledge("kn-original", domain.Knowledge{
+		Created: now, Updated: now, Type: domain.KnowledgeType("property"),
+		OrganizedAt: &now,
+		Subject:     "subject", Feedstocks: []string{"fs-identity"},
+		Status: domain.StatusPending,
+	}, "## Claim\n\nIdentity comes from the frontmatter."); err != nil {
+		t.Fatal(err)
+	}
+	originalPath, err := dataStore.KnowledgePath("kn-original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamedPath, err := dataStore.KnowledgePath("kn-renamed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(renamedPath, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := dataStore.FindKnowledge("kn-renamed"); err == nil {
+		t.Fatal("expected a copy carrying another identity to be unfindable by its file name")
+	}
+	found, err := dataStore.FindKnowledge("kn-original")
+	if err != nil || found.Knowledge.ID != "kn-original" || found.Path != originalPath {
+		t.Fatalf("knowledge = %#v, path = %q, error = %v", found.Knowledge, found.Path, err)
+	}
+}

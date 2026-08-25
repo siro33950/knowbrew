@@ -513,6 +513,9 @@ func (s *Store) FindKnowledge(id string) (KnowledgeFile, error) {
 	if err != nil {
 		return KnowledgeFile{}, err
 	}
+	if knowledge.ID != id {
+		return KnowledgeFile{}, fmt.Errorf("knowledge %q was not found", id)
+	}
 	return KnowledgeFile{Path: path, Knowledge: knowledge, Body: body}, nil
 }
 
