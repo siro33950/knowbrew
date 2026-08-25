@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -42,6 +43,36 @@ type groupConcurrencyRunner struct {
 	active  atomic.Int32
 	maximum atomic.Int32
 	barrier chan struct{}
+}
+
+type crossCuttingRunner struct {
+	ids       []string
+	judgments map[string]json.RawMessage
+}
+
+func (runner crossCuttingRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	key,
+	_ string,
+) (agent.RunResult, error) {
+	switch task {
+	case agent.TaskBrewGroup:
+		groups := make([]map[string][]string, 0, len(runner.ids))
+		for _, id := range runner.ids {
+			groups = append(groups, map[string][]string{"knowledge_ids": {id}})
+		}
+		output, err := json.Marshal(map[string]any{"groups": groups})
+		return agent.RunResult{Output: output}, err
+	case agent.TaskBrewRelate:
+		output, exists := runner.judgments[key]
+		if !exists {
+			return agent.RunResult{}, fmt.Errorf("no relation judgment for %s", key)
+		}
+		return agent.RunResult{Output: output}, nil
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
 }
 
 func (runner *groupConcurrencyRunner) Run(
@@ -446,6 +477,14 @@ func TestB004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
 	}
 }
 
+func TestParallelAndSequentialBrewProduceSameRetainedKnowledgeGraph(t *testing.T) {
+	sequential := runCrossCuttingBrewScenario(t, 1)
+	parallel := runCrossCuttingBrewScenario(t, 4)
+	if sequential != parallel {
+		t.Fatalf("parallel Brew differs from sequential Brew:\nsequential: %s\nparallel:   %s", sequential, parallel)
+	}
+}
+
 func TestB008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
@@ -645,4 +684,123 @@ func newActionOutput(id string) json.RawMessage {
 		`{"actions":[{"knowledge_id":%q,"resolution":{"kind":"new","knowledge_ids":[],"draft":null}}]}`,
 		id,
 	))
+}
+
+func runCrossCuttingBrewScenario(t *testing.T, concurrency int) string {
+	t.Helper()
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
+	targetIDs := []string{"kn-same-head", "kn-partial-head", "kn-opposed-head"}
+	for index, id := range targetIDs {
+		seedKnowledge(
+			t, dataStore, repository, id, "knowbrew", "Existing "+id+".",
+			base.Add(time.Duration(index)*time.Minute), true,
+		)
+	}
+	inputIDs := []string{"kn-new", "kn-same", "kn-partial", "kn-opposed", "kn-invalid"}
+	for index, id := range inputIDs {
+		seedKnowledge(
+			t, dataStore, repository, id, "knowbrew", "Input "+id+".",
+			base.Add(time.Duration(index+10)*time.Minute), false,
+		)
+	}
+	inputPaths := make([]string, 0, len(inputIDs))
+	for _, id := range inputIDs {
+		path, err := dataStore.KnowledgePath(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inputPaths = append(inputPaths, path)
+	}
+	runner := crossCuttingRunner{
+		ids: inputIDs,
+		judgments: map[string]json.RawMessage{
+			"kn-new": json.RawMessage(
+				`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+			),
+			"kn-same": json.RawMessage(
+				`{"judgment":{"kind":"same","target_id":"kn-same-head","draft":null}}`,
+			),
+			"kn-partial": json.RawMessage(
+				`{"judgment":{"kind":"partial","target_id":"kn-partial-head","draft":{"type":"property","subject":"knowbrew","statement":"Merged partial claim.","rationale":"Combined evidence."}}}`,
+			),
+			"kn-opposed": json.RawMessage(
+				`{"judgment":{"kind":"opposed","target_id":"kn-opposed-head","draft":null}}`,
+			),
+			"kn-invalid": json.RawMessage(
+				`{"judgment":{"kind":"invalid","target_id":null,"draft":null}}`,
+			),
+		},
+	}
+	finder := &fixedCandidateFinder{results: map[string][]string{"knowbrew": targetIDs}}
+	summary, err := (Service{
+		Settings: Settings{Concurrency: concurrency}, Repository: repository,
+		Runner: runner, Candidates: finder,
+	}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.SubjectsProcessed != 1 || summary.SubjectsFailed != 0 ||
+		!slices.Equal(summary.ChangedSubjects, []string{"knowbrew"}) {
+		t.Fatalf("summary = %#v", summary)
+	}
+	for index, path := range inputPaths {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("input %s was not retained at %s: %v", inputIDs[index], path, err)
+		}
+	}
+	return logicalKnowledgeGraph(t, repository)
+}
+
+func logicalKnowledgeGraph(t *testing.T, repository Repository) string {
+	t.Helper()
+	documents, warnings, err := repository.ListKnowledge()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("knowledge warnings = %#v", warnings)
+	}
+	labels := make(map[string]string, len(documents))
+	for _, document := range documents {
+		labels[document.Knowledge.ID] = document.Statement
+	}
+	type logicalKnowledge struct {
+		Statement     string        `json:"statement"`
+		Rationale     string        `json:"rationale,omitempty"`
+		EstablishedBy string        `json:"established_by"`
+		Feedstocks    []string      `json:"feedstocks"`
+		Supersedes    []string      `json:"supersedes,omitempty"`
+		SupersededBy  string        `json:"superseded_by,omitempty"`
+		Status        domain.Status `json:"status"`
+		Organized     bool          `json:"organized"`
+		Invalidated   bool          `json:"invalidated"`
+	}
+	result := make([]logicalKnowledge, 0, len(documents))
+	for _, document := range documents {
+		supersedes := make([]string, 0, len(document.Knowledge.Supersedes))
+		for _, id := range document.Knowledge.Supersedes {
+			supersedes = append(supersedes, labels[id])
+		}
+		slices.Sort(supersedes)
+		result = append(result, logicalKnowledge{
+			Statement: document.Statement, Rationale: document.Rationale,
+			EstablishedBy: document.Knowledge.EstablishedBy,
+			Feedstocks:    append([]string(nil), document.Knowledge.Feedstocks...),
+			Supersedes:    supersedes,
+			SupersededBy:  labels[document.Knowledge.SupersededBy],
+			Status:        domain.EffectiveKnowledgeStatus(document.Knowledge),
+			Organized:     document.Knowledge.OrganizedAt != nil,
+			Invalidated:   document.Knowledge.InvalidatedAt != nil,
+		})
+	}
+	slices.SortFunc(result, func(left, right logicalKnowledge) int {
+		return strings.Compare(left.Statement, right.Statement)
+	})
+	data, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
 }
