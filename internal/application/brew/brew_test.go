@@ -532,7 +532,7 @@ func TestB018B026B024BrewUsesStoredKnowledgeAndReportsChangedSubject(t *testing.
 	}
 }
 
-func TestB009B015BrewPromptContainsOnlyCandidateHeadsWithoutOrigins(t *testing.T) {
+func TestIssue22B009B015BrewPromptContainsOnlyCandidateHeadsWithoutOrigins(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	base := time.Now().UTC().Add(-time.Hour)
@@ -641,7 +641,7 @@ func TestB021B022SubjectsRunConcurrentlyAndRemainIsolated(t *testing.T) {
 	}
 }
 
-func TestB004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
+func TestIssue22B004OneSubjectUsesMultipleWorkersForIndependentGroups(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	base := time.Now().UTC()
@@ -794,7 +794,7 @@ func TestParallelAndSequentialBrewProduceSameRetainedKnowledgeGraph(t *testing.T
 	}
 }
 
-func TestB008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
+func TestIssue22B008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	base := time.Now().UTC()
@@ -833,7 +833,7 @@ func TestB008DiscardRetainsInvalidatedInputAtomically(t *testing.T) {
 	}
 }
 
-func TestB027InvalidOrganizationPlanCanRetryOnlyUnfinishedInputs(t *testing.T) {
+func TestIssue22B007InvalidOrganizationPlanCanRetryOnlyUnfinishedInputs(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew", "other")
 	base := time.Now().UTC()
@@ -939,7 +939,7 @@ func TestB023BrewProcessesOnlyNewInputs(t *testing.T) {
 	}
 }
 
-func TestB023B027OrganizationLeavesInputsAddedAfterSnapshotForNextRun(t *testing.T) {
+func TestIssue22B007OrganizationLeavesInputsAddedAfterSnapshotForNextRun(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	first := seedKnowledge(

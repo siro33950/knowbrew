@@ -259,7 +259,7 @@ func TestPhase3RestrictsTargetsAndOmitsCandidateOrigins(t *testing.T) {
 	}
 }
 
-func TestB014InvalidPhase1PartitionLeavesWholeBatchUnorganized(t *testing.T) {
+func TestIssue22B014InvalidPhase1PartitionLeavesWholeBatchUnorganized(t *testing.T) {
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	first := seedKnowledge(
