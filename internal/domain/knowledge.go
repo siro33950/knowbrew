@@ -574,13 +574,20 @@ func ValidateKnowledgeGraph(records map[string]KnowledgeRecord) error {
 	}
 	claims := make(map[string]string)
 	for _, record := range KnowledgeHeads(records) {
-		key := record.Knowledge.Subject + "\x00" + strings.ToLower(strings.Join(strings.Fields(record.Statement), " "))
+		key := KnowledgeClaimKey(record.Knowledge.Subject, record.Statement)
 		if previous, exists := claims[key]; exists {
 			return fmt.Errorf("duplicate current Knowledge claims: %s and %s", previous, record.Knowledge.ID)
 		}
 		claims[key] = record.Knowledge.ID
 	}
 	return nil
+}
+
+// KnowledgeClaimKey identifies a claim the way ValidateKnowledgeGraph does, so
+// callers can collapse identical claims before the graph rejects two heads.
+func KnowledgeClaimKey(subject, statement string) string {
+	return MasterName(subject) + "\x00" +
+		strings.ToLower(strings.Join(strings.Fields(statement), " "))
 }
 
 func KnowledgeHeads(records map[string]KnowledgeRecord) []KnowledgeRecord {

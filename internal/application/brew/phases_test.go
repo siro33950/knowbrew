@@ -98,7 +98,7 @@ func (runner invalidDomainPlanRunner) Run(
 		))}, nil
 	case agent.TaskBrewCompare:
 		return agent.RunResult{Output: json.RawMessage(
-			`{"judgment":{"kind":"partial","draft":{"type":"property","subject":"other","statement":"Invalid merged fact.","rationale":""}}}`,
+			`{"judgment":{"kind":"partial","draft":{"type":"property","subject":"knowbrew","statement":"   ","rationale":""}}}`,
 		)}, nil
 	case agent.TaskBrewRelate:
 		return agent.RunResult{Output: json.RawMessage(
@@ -383,5 +383,90 @@ func phaseTestRecord(
 			Status: domain.StatusPending,
 		},
 		Statement: statement, Established: feedstock,
+	}
+}
+
+func TestIssue22PhaseTwoCollapsesIdenticalClaimsWithoutAnLLMCall(t *testing.T) {
+	base := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
+	inputs := []domain.KnowledgeRecord{
+		phaseTestRecord("kn-first", "Same claim.", "fs-first", base),
+		phaseTestRecord("kn-second", "  same   CLAIM.  ", "fs-second", base.Add(time.Minute)),
+	}
+	runner := &queuedPhaseRunner{outputs: map[agent.Task][]json.RawMessage{}}
+	plan, _, err := buildPhase2Plan(context.Background(), runner, promptResources{}, semanticGroup{
+		Subject: "knowbrew", StableKey: "kn-first", Inputs: inputs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("identical claims still called the LLM: %#v", runner.calls)
+	}
+	if len(plan.Conclusions) != 1 {
+		t.Fatalf("conclusions = %#v", plan.Conclusions)
+	}
+	second := plan.BaseActions["kn-second"].Resolution
+	if second.Kind != domain.ResolutionEquivalent ||
+		!slices.Equal(second.KnowledgeIDs, []string{"kn-first"}) {
+		t.Fatalf("second resolution = %#v", second)
+	}
+}
+
+func TestIssue22PhaseThreeCollapsesAClaimIdenticalToAnExistingHead(t *testing.T) {
+	base := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
+	input := phaseTestRecord("kn-input", "Existing claim.", "fs-input", base.Add(time.Minute))
+	head := phaseTestRecord("kn-head", "existing claim.", "fs-head", base)
+	organizedAt := base
+	head.Knowledge.OrganizedAt = &organizedAt
+	basePlan := groupPlan{
+		Group: semanticGroup{
+			Subject: "knowbrew", StableKey: "kn-input",
+			Inputs: []domain.KnowledgeRecord{input},
+		},
+		BaseActions: map[string]domain.OrganizationAction{"kn-input": {
+			KnowledgeID: "kn-input", Resolution: domain.Resolution{Kind: domain.ResolutionNew},
+		}},
+		Conclusions: []phase2Conclusion{{
+			ID: "kn-input", ReferenceID: "kn-input", Record: input, Members: []string{"kn-input"},
+		}},
+		GeneratedIDByInput: map[string]string{},
+	}
+	runner := &queuedPhaseRunner{outputs: map[agent.Task][]json.RawMessage{}}
+	plan, _, err := evaluatePhase3(
+		context.Background(), runner, nil, promptResources{}, basePlan,
+		[]domain.KnowledgeRecord{head},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("an identical head still called the LLM: %#v", runner.calls)
+	}
+	if len(plan.Phase3) != 1 || plan.Phase3[0].Resolution.Kind != domain.ResolutionEquivalent ||
+		!slices.Equal(plan.Phase3[0].Resolution.KnowledgeIDs, []string{"kn-head"}) {
+		t.Fatalf("phase 3 = %#v", plan.Phase3)
+	}
+}
+
+func TestIssue22MergedDraftKeepsTheSubjectTheLLMWasGiven(t *testing.T) {
+	base := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
+	inputs := []domain.KnowledgeRecord{
+		phaseTestRecord("kn-first", "First.", "fs-first", base),
+		phaseTestRecord("kn-second", "Second.", "fs-second", base.Add(time.Minute)),
+	}
+	runner := &queuedPhaseRunner{outputs: map[agent.Task][]json.RawMessage{
+		agent.TaskBrewCompare: {json.RawMessage(
+			`{"judgment":{"kind":"partial","draft":{"type":"property","subject":"somewhere-else","statement":"Merged.","rationale":""}}}`,
+		)},
+	}}
+	plan, _, err := buildPhase2Plan(context.Background(), runner, promptResources{}, semanticGroup{
+		Subject: "knowbrew", StableKey: "kn-first", Inputs: inputs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft := plan.BaseActions["kn-second"].Resolution.Draft
+	if draft == nil || draft.Subject != "knowbrew" {
+		t.Fatalf("merged draft = %#v", draft)
 	}
 }

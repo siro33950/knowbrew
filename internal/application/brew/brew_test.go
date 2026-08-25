@@ -906,7 +906,7 @@ func TestIssue22B007InvalidOrganizationPlanCanRetryOnlyUnfinishedInputs(t *testi
 				`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
 			),
 			second.Knowledge.ID: json.RawMessage(fmt.Sprintf(
-				`{"judgment":{"kind":"partial","target_id":%q,"draft":{"type":"property","subject":"other","statement":"Invalid merged fact.","rationale":""}}}`,
+				`{"judgment":{"kind":"partial","target_id":%q,"draft":{"type":"property","subject":"knowbrew","statement":"   ","rationale":""}}}`,
 				head.Knowledge.ID,
 			)),
 		},

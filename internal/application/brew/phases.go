@@ -194,6 +194,24 @@ func buildPhase2Plan(
 		matched := false
 		for index := range plan.Conclusions {
 			conclusion := &plan.Conclusions[index]
+			// An identical claim cannot become a second head: ValidateKnowledgeGraph
+			// rejects two heads that share a Subject and statement. Collapse it here
+			// instead of asking the LLM and failing in the commit.
+			if sameClaim(conclusion.Record, input) {
+				conclusion.Record.Knowledge.Feedstocks = domain.UniqueSorted(append(
+					conclusion.Record.Knowledge.Feedstocks, input.Knowledge.Feedstocks...,
+				))
+				conclusion.Members = append(conclusion.Members, input.Knowledge.ID)
+				plan.BaseActions[input.Knowledge.ID] = domain.OrganizationAction{
+					KnowledgeID: input.Knowledge.ID,
+					Resolution: domain.Resolution{
+						Kind:         domain.ResolutionEquivalent,
+						KnowledgeIDs: []string{conclusion.ReferenceID},
+					},
+				}
+				matched = true
+				break
+			}
 			prompt, err := comparisonPrompt(resources, conclusion.Record, input)
 			if err != nil {
 				return groupPlan{}, usage, err
@@ -228,6 +246,9 @@ func buildPhase2Plan(
 				conclusion.Members = append(conclusion.Members, input.Knowledge.ID)
 			case phasePartial:
 				resolution.Kind = domain.ResolutionComplements
+				draft := *judgment.Draft
+				draft.Subject = conclusion.Record.Knowledge.Subject
+				judgment.Draft = &draft
 				resolution.Draft = judgment.Draft
 				generatedID := newBrewKnowledgeID()
 				plan.GeneratedIDByInput[input.Knowledge.ID] = generatedID
@@ -288,6 +309,20 @@ func evaluatePhase3(
 	}
 	var usage agent.Usage
 	for _, conclusion := range plan.Conclusions {
+		if targetID, exists := identicalHead(current, conclusion.Record); exists {
+			target := current[targetID]
+			target.Knowledge.Feedstocks = domain.UniqueSorted(append(
+				target.Knowledge.Feedstocks, conclusion.Record.Knowledge.Feedstocks...,
+			))
+			current[targetID] = target
+			plan.Phase3 = append(plan.Phase3, phase3Operation{
+				ConclusionID: conclusion.ID,
+				Resolution: domain.Resolution{
+					Kind: domain.ResolutionEquivalent, KnowledgeIDs: []string{targetID},
+				},
+			})
+			continue
+		}
 		allowed := make([]string, 0, len(current))
 		for id := range current {
 			if id != conclusion.ID {
@@ -369,10 +404,13 @@ func evaluatePhase3(
 			))
 			current[targetID] = target
 		case phasePartial:
+			draft := *judgment.Draft
+			draft.Subject = conclusion.Record.Knowledge.Subject
 			operation.Resolution = domain.Resolution{
 				Kind: domain.ResolutionComplements, KnowledgeIDs: []string{targetID},
-				Draft: judgment.Draft,
+				Draft: &draft,
 			}
+			judgment.Draft = &draft
 			operation.GeneratedID = newBrewKnowledgeID()
 			delete(current, targetID)
 			current[operation.GeneratedID] = mergeVirtualKnowledge(
@@ -577,6 +615,31 @@ func mergeVirtualKnowledge(
 		},
 		Statement: draft.Statement, Rationale: draft.Rationale, Established: established,
 	}
+}
+
+func sameClaim(left, right domain.KnowledgeRecord) bool {
+	return domain.KnowledgeClaimKey(left.Knowledge.Subject, left.Statement) ==
+		domain.KnowledgeClaimKey(right.Knowledge.Subject, right.Statement)
+}
+
+func identicalHead(
+	heads map[string]domain.KnowledgeRecord,
+	conclusion domain.KnowledgeRecord,
+) (string, bool) {
+	key := domain.KnowledgeClaimKey(conclusion.Knowledge.Subject, conclusion.Statement)
+	match := ""
+	for id, head := range heads {
+		if id == conclusion.Knowledge.ID {
+			continue
+		}
+		if domain.KnowledgeClaimKey(head.Knowledge.Subject, head.Statement) != key {
+			continue
+		}
+		if match == "" || id < match {
+			match = id
+		}
+	}
+	return match, match != ""
 }
 
 func shareFeedstock(left, right domain.KnowledgeRecord) bool {
