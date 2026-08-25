@@ -1,6 +1,7 @@
 package query
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -195,6 +197,248 @@ func (gateway Gateway) Text(
 		return nil, err
 	}
 	return rankedRows(rows)
+}
+
+func (gateway Gateway) FindCandidates(
+	ctx context.Context,
+	subject,
+	statement string,
+	branchLimit int,
+	knowledgeIDs []string,
+) ([]string, error) {
+	if gateway.Store == nil {
+		return nil, errors.New("search store is required")
+	}
+	subject = domain.MasterName(subject)
+	if subject == "" {
+		return nil, errors.New("candidate subject is required")
+	}
+	statement = strings.TrimSpace(statement)
+	if statement == "" {
+		return nil, errors.New("candidate statement is required")
+	}
+	if branchLimit < 1 {
+		return nil, errors.New("candidate branch limit must be at least 1")
+	}
+	eligible, err := gateway.candidateEligibleIDs(ctx, subject, knowledgeIDs)
+	if err != nil || len(eligible) == 0 {
+		return nil, err
+	}
+	type branchResult struct {
+		name   string
+		ranked []searchapp.RankedID
+		err    error
+	}
+	results := make(chan branchResult, 2)
+	go func() {
+		ranked, branchErr := gateway.textCandidates(
+			ctx, subject, statement, branchLimit, eligible,
+		)
+		results <- branchResult{name: "text", ranked: ranked, err: branchErr}
+	}()
+	go func() {
+		ranked, branchErr := gateway.vectorCandidates(ctx, statement, branchLimit, eligible)
+		results <- branchResult{name: "vector", ranked: ranked, err: branchErr}
+	}()
+	var textRanked, vectorRanked []searchapp.RankedID
+	for range 2 {
+		result := <-results
+		if result.name == "text" {
+			if result.err != nil {
+				return nil, result.err
+			}
+			textRanked = result.ranked
+			continue
+		}
+		if result.err == nil {
+			vectorRanked = result.ranked
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return mergeCandidateRanks(textRanked, vectorRanked), nil
+}
+
+func (gateway Gateway) candidateEligibleIDs(
+	ctx context.Context,
+	subject string,
+	knowledgeIDs []string,
+) (map[string]struct{}, error) {
+	requested := make(map[string]struct{}, len(knowledgeIDs))
+	for _, id := range knowledgeIDs {
+		if id != "" {
+			requested[id] = struct{}{}
+		}
+	}
+	if len(requested) == 0 {
+		return map[string]struct{}{}, nil
+	}
+	database, err := gateway.openTextIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = database.Close() }()
+	rows, err := database.QueryContext(ctx, `SELECT d.id FROM documents d
+		WHERE d.kind=? AND EXISTS (
+			SELECT 1 FROM json_each(d.subjects) WHERE value=?
+		)`, string(searchapp.TargetKnowledge), subject)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	eligible := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if _, exists := requested[id]; exists {
+			eligible[id] = struct{}{}
+		}
+	}
+	return eligible, rows.Err()
+}
+
+func (gateway Gateway) textCandidates(
+	ctx context.Context,
+	subject,
+	statement string,
+	limit int,
+	eligible map[string]struct{},
+) ([]searchapp.RankedID, error) {
+	database, err := gateway.openTextIndex(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = database.Close() }()
+	textQuery := newTextSearchQuery([]string{statement})
+	with, from, matchArgs := textQuery.tableSQL(true)
+	predicate, predicateArgs := textQuery.predicateSQL()
+	order, orderArgs := textQuery.orderSQL()
+	queryArgs := append([]any{}, matchArgs...)
+	queryArgs = append(queryArgs, string(searchapp.TargetKnowledge), subject)
+	queryArgs = append(queryArgs, predicateArgs...)
+	queryArgs = append(queryArgs, orderArgs...)
+	rows, err := database.QueryContext(ctx,
+		with+`SELECT d.id`+from+` WHERE 1=1
+			AND d.kind=? AND EXISTS (
+				SELECT 1 FROM json_each(d.subjects) WHERE value=?
+			)`+predicate+order,
+		queryArgs...,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	ranked := make([]searchapp.RankedID, 0, limit)
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if _, exists := eligible[id]; !exists {
+			continue
+		}
+		ranked = append(ranked, searchapp.RankedID{ID: id, Rank: len(ranked) + 1})
+		if len(ranked) == limit {
+			break
+		}
+	}
+	return ranked, rows.Err()
+}
+
+func (gateway Gateway) vectorCandidates(
+	ctx context.Context,
+	statement string,
+	limit int,
+	eligible map[string]struct{},
+) ([]searchapp.RankedID, error) {
+	if gateway.Encoder == nil {
+		return nil, errors.New("vector candidates are unavailable")
+	}
+	vector, err := gateway.Encoder.EncodeQuery(ctx, statement)
+	if err != nil {
+		return nil, fmt.Errorf("embed candidate query: %w", err)
+	}
+	database, err := openVectorIndexReadOnly(ctx, gateway.vectorPath())
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = database.Close() }()
+	var count int
+	if err := database.QueryRowContext(ctx,
+		`SELECT count(*) FROM vector_documents WHERE kind=?`,
+		string(searchapp.TargetKnowledge),
+	).Scan(&count); err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	serialized, err := sqlitevec.SerializeFloat32(vector)
+	if err != nil {
+		return nil, err
+	}
+	k := min(count, max(1, limit))
+	for {
+		ranked, err := vectorPrefix(
+			ctx, database, "knowledge_vectors", serialized, eligible, k, limit,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if len(ranked) >= limit || k == count {
+			return ranked, nil
+		}
+		k = min(count, k*2)
+	}
+}
+
+func mergeCandidateRanks(textRanked, vectorRanked []searchapp.RankedID) []string {
+	const missingRank = int(^uint(0) >> 1)
+	type candidate struct {
+		id                   string
+		textRank, vectorRank int
+	}
+	candidates := make(map[string]candidate, len(textRanked)+len(vectorRanked))
+	for _, ranked := range textRanked {
+		candidates[ranked.ID] = candidate{
+			id: ranked.ID, textRank: ranked.Rank, vectorRank: missingRank,
+		}
+	}
+	for _, ranked := range vectorRanked {
+		value, exists := candidates[ranked.ID]
+		if !exists {
+			value = candidate{id: ranked.ID, textRank: missingRank}
+		}
+		value.vectorRank = ranked.Rank
+		candidates[ranked.ID] = value
+	}
+	ordered := make([]candidate, 0, len(candidates))
+	for _, value := range candidates {
+		ordered = append(ordered, value)
+	}
+	slices.SortFunc(ordered, func(left, right candidate) int {
+		if compared := cmp.Compare(
+			min(left.textRank, left.vectorRank),
+			min(right.textRank, right.vectorRank),
+		); compared != 0 {
+			return compared
+		}
+		if compared := cmp.Compare(left.textRank, right.textRank); compared != 0 {
+			return compared
+		}
+		if compared := cmp.Compare(left.vectorRank, right.vectorRank); compared != 0 {
+			return compared
+		}
+		return strings.Compare(left.id, right.id)
+	})
+	ids := make([]string, len(ordered))
+	for index, value := range ordered {
+		ids[index] = value.id
+	}
+	return ids
 }
 
 func (gateway Gateway) Vector(

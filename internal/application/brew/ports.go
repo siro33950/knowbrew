@@ -41,6 +41,10 @@ type SearchIndex interface {
 	Sync(context.Context) ([]diagnostic.Warning, error)
 }
 
+type CandidateFinder interface {
+	FindCandidates(context.Context, string, string, int, []string) ([]string, error)
+}
+
 type Progress interface {
 	Write([]byte) (int, error)
 	Start(string)

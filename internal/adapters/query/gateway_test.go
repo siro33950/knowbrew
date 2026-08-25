@@ -10,9 +10,12 @@ import (
 	"testing"
 	"time"
 
+	brewapp "github.com/siro33950/knowbrew/internal/application/brew"
 	searchapp "github.com/siro33950/knowbrew/internal/application/search"
 	"github.com/siro33950/knowbrew/internal/domain"
 )
+
+var _ brewapp.CandidateFinder = Gateway{}
 
 func TestGatewaySynchronizesAndSearchesVectors(t *testing.T) {
 	dataStore := newStore(t)
@@ -130,6 +133,184 @@ func TestGatewayTextUsesTrigramORAndShortFallbackRanking(t *testing.T) {
 		if _, exists := matching[id]; !exists {
 			t.Fatalf("matching IDs do not contain %q: %#v", id, matching)
 		}
+	}
+}
+
+func TestMergeCandidateRanksUsesSpecifiedOrder(t *testing.T) {
+	textRanked := []searchapp.RankedID{
+		{ID: "b", Rank: 1},
+		{ID: "a", Rank: 2},
+		{ID: "d", Rank: 3},
+	}
+	vectorRanked := []searchapp.RankedID{
+		{ID: "a", Rank: 1},
+		{ID: "c", Rank: 1},
+		{ID: "b", Rank: 3},
+	}
+	if got, want := fmt.Sprint(mergeCandidateRanks(textRanked, vectorRanked)), "[b a c d]"; got != want {
+		t.Fatalf("merged candidates = %s, want %s", got, want)
+	}
+}
+
+func TestCandidateFinderUsesOnlyProvidedSubjectHeadsAndIgnoresIndexStatus(t *testing.T) {
+	dataStore := newStore(t)
+	source := writeFeedstock(t, dataStore, "fs-candidates", time.Now().UTC(), "candidate source")
+	for id, claim := range map[string]string{
+		"text-head":         "alphamarker text candidate",
+		"vector-head":       "betavector semantic candidate",
+		"both-head":         "alphamarker betavector candidate",
+		"status-head":       "alphamarker status candidate",
+		"excluded-head":     "alphamarker excluded candidate",
+		"different-subject": "alphamarker other subject candidate",
+	} {
+		path := writeKnowledge(t, dataStore, id, source.ID, domain.StatusActive, claim)
+		if id == "different-subject" {
+			knowledge, body, err := dataStore.ReadKnowledge(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			knowledge.Subject = "other-subject"
+			if err := writeKnowledgeForTest(path, knowledge, body); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	gateway := Gateway{Store: dataStore, Encoder: candidateBranchEncoder{}}
+	if _, _, err := gateway.Synchronize(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	database, err := openIndex(context.Background(), filepath.Join(
+		dataStore.Root, ".knowbrew", "state", "index.sqlite",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := database.Exec(`UPDATE documents SET status=? WHERE kind=? AND id=?`,
+		string(domain.StatusSuperseded), string(TargetKnowledge), "status-head"); err != nil {
+		_ = database.Close()
+		t.Fatal(err)
+	}
+	if err := database.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ids, err := gateway.FindCandidates(
+		context.Background(),
+		"subject",
+		"alphamarker",
+		10,
+		[]string{"text-head", "vector-head", "both-head", "status-head", "different-subject"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]bool{
+		"text-head": true, "vector-head": true, "both-head": true, "status-head": true,
+	}
+	if len(ids) != len(want) {
+		t.Fatalf("candidate IDs = %#v", ids)
+	}
+	for _, id := range ids {
+		if !want[id] {
+			t.Fatalf("unexpected candidate %q in %#v", id, ids)
+		}
+	}
+}
+
+func TestCandidateFinderFallsBackToTextWhenVectorIsUnavailable(t *testing.T) {
+	dataStore := newStore(t)
+	source := writeFeedstock(t, dataStore, "fs-fallback", time.Now().UTC(), "candidate source")
+	writeKnowledge(t, dataStore, "text-head", source.ID, domain.StatusActive, "alphamarker text candidate")
+	textOnly := Gateway{Store: dataStore}
+	if _, _, err := textOnly.Synchronize(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	vectorReady := Gateway{Store: dataStore, Encoder: candidateBranchEncoder{}}
+	if _, _, err := vectorReady.Synchronize(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, test := range []struct {
+		name    string
+		gateway Gateway
+	}{
+		{name: "disabled", gateway: textOnly},
+		{
+			name: "query failure",
+			gateway: Gateway{Store: dataStore, Encoder: candidateQueryFailingEncoder{
+				candidateBranchEncoder: candidateBranchEncoder{},
+			}},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ids, err := test.gateway.FindCandidates(
+				context.Background(), "subject", "alphamarker", 200, []string{"text-head"},
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fmt.Sprint(ids) != "[text-head]" {
+				t.Fatalf("candidate IDs = %#v", ids)
+			}
+		})
+	}
+
+	if err := os.Remove(vectorReady.vectorPath()); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := vectorReady.FindCandidates(
+		context.Background(), "subject", "alphamarker", 200, []string{"text-head"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(ids) != "[text-head]" {
+		t.Fatalf("missing vector database fallback = %#v", ids)
+	}
+}
+
+func TestCandidateFinderKeepsEachBranchTop200BeforeUnion(t *testing.T) {
+	dataStore := newStore(t)
+	source := writeFeedstock(t, dataStore, "fs-branch-limits", time.Now().UTC(), "candidate source")
+	allIDs := make([]string, 0, 410)
+	for index := range 205 {
+		id := fmt.Sprintf("text-%03d", index)
+		writeKnowledge(t, dataStore, id, source.ID, domain.StatusActive,
+			fmt.Sprintf("alphamarker candidate %03d", index))
+		allIDs = append(allIDs, id)
+	}
+	for index := range 205 {
+		id := fmt.Sprintf("vector-%03d", index)
+		writeKnowledge(t, dataStore, id, source.ID, domain.StatusActive,
+			fmt.Sprintf("betavector candidate %03d", index))
+		allIDs = append(allIDs, id)
+	}
+	gateway := Gateway{Store: dataStore, Encoder: candidateBranchEncoder{}}
+	if _, _, err := gateway.Synchronize(context.Background(), false); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := gateway.FindCandidates(
+		context.Background(), "subject", "alphamarker", 200, allIDs,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ids) != 400 {
+		t.Fatalf("candidate count = %d, want 400", len(ids))
+	}
+	var textCount, vectorCount int
+	for _, id := range ids {
+		switch {
+		case strings.HasPrefix(id, "text-"):
+			textCount++
+		case strings.HasPrefix(id, "vector-"):
+			vectorCount++
+		default:
+			t.Fatalf("unexpected candidate ID %q", id)
+		}
+	}
+	if textCount != 200 || vectorCount != 200 {
+		t.Fatalf("branch counts text=%d vector=%d", textCount, vectorCount)
 	}
 }
 
@@ -375,6 +556,37 @@ func semanticVector(text string) []float32 {
 		return []float32{1, 0}
 	}
 	return []float32{0, 1}
+}
+
+type candidateBranchEncoder struct{}
+
+func (candidateBranchEncoder) ID() string     { return "candidate-v1" }
+func (candidateBranchEncoder) Dimension() int { return 2 }
+func (candidateBranchEncoder) Close() error   { return nil }
+func (candidateBranchEncoder) EncodeDocuments(
+	_ context.Context,
+	texts []string,
+) ([][]float32, error) {
+	result := make([][]float32, len(texts))
+	for index, text := range texts {
+		if strings.Contains(strings.ToLower(text), "betavector") {
+			result[index] = []float32{1, 0}
+		} else {
+			result[index] = []float32{0, 1}
+		}
+	}
+	return result, nil
+}
+func (candidateBranchEncoder) EncodeQuery(context.Context, string) ([]float32, error) {
+	return []float32{1, 0}, nil
+}
+
+type candidateQueryFailingEncoder struct {
+	candidateBranchEncoder
+}
+
+func (candidateQueryFailingEncoder) EncodeQuery(context.Context, string) ([]float32, error) {
+	return nil, errors.New("candidate query embedding failed")
 }
 
 type failingEncoder struct{ semanticFakeEncoder }
