@@ -220,7 +220,27 @@ func (gateway Gateway) FindCandidates(
 	if branchLimit < 1 {
 		return nil, errors.New("candidate branch limit must be at least 1")
 	}
-	eligible, err := gateway.candidateEligibleIDs(ctx, subject, knowledgeIDs)
+	requested := make([]string, 0, len(knowledgeIDs))
+	seen := make(map[string]struct{}, len(knowledgeIDs))
+	for _, id := range knowledgeIDs {
+		if id == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		requested = append(requested, id)
+	}
+	if len(requested) == 0 {
+		return nil, nil
+	}
+	slices.Sort(requested)
+	encoded, err := json.Marshal(requested)
+	if err != nil {
+		return nil, err
+	}
+	eligible, err := gateway.candidateEligibleIDs(ctx, subject, string(encoded))
 	if err != nil || len(eligible) == 0 {
 		return nil, err
 	}
@@ -232,7 +252,7 @@ func (gateway Gateway) FindCandidates(
 	results := make(chan branchResult, 2)
 	go func() {
 		ranked, branchErr := gateway.textCandidates(
-			ctx, subject, statement, branchLimit, eligible,
+			ctx, subject, statement, branchLimit, string(encoded),
 		)
 		results <- branchResult{name: "text", ranked: ranked, err: branchErr}
 	}()
@@ -262,18 +282,9 @@ func (gateway Gateway) FindCandidates(
 
 func (gateway Gateway) candidateEligibleIDs(
 	ctx context.Context,
-	subject string,
-	knowledgeIDs []string,
+	subject,
+	identifiers string,
 ) (map[string]struct{}, error) {
-	requested := make(map[string]struct{}, len(knowledgeIDs))
-	for _, id := range knowledgeIDs {
-		if id != "" {
-			requested[id] = struct{}{}
-		}
-	}
-	if len(requested) == 0 {
-		return map[string]struct{}{}, nil
-	}
 	database, err := gateway.openTextIndex(ctx)
 	if err != nil {
 		return nil, err
@@ -282,7 +293,10 @@ func (gateway Gateway) candidateEligibleIDs(
 	rows, err := database.QueryContext(ctx, `SELECT d.id FROM documents d
 		WHERE d.kind=? AND EXISTS (
 			SELECT 1 FROM json_each(d.subjects) WHERE value=?
-		)`, string(searchapp.TargetKnowledge), subject)
+		)
+		AND d.id IN (SELECT value FROM json_each(?))`,
+		string(searchapp.TargetKnowledge), subject, identifiers,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -293,9 +307,7 @@ func (gateway Gateway) candidateEligibleIDs(
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		if _, exists := requested[id]; exists {
-			eligible[id] = struct{}{}
-		}
+		eligible[id] = struct{}{}
 	}
 	return eligible, rows.Err()
 }
@@ -305,7 +317,7 @@ func (gateway Gateway) textCandidates(
 	subject,
 	statement string,
 	limit int,
-	eligible map[string]struct{},
+	identifiers string,
 ) ([]searchapp.RankedID, error) {
 	database, err := gateway.openTextIndex(ctx)
 	if err != nil {
@@ -317,14 +329,16 @@ func (gateway Gateway) textCandidates(
 	predicate, predicateArgs := textQuery.predicateSQL()
 	order, orderArgs := textQuery.orderSQL()
 	queryArgs := append([]any{}, matchArgs...)
-	queryArgs = append(queryArgs, string(searchapp.TargetKnowledge), subject)
+	queryArgs = append(queryArgs, string(searchapp.TargetKnowledge), subject, identifiers)
 	queryArgs = append(queryArgs, predicateArgs...)
 	queryArgs = append(queryArgs, orderArgs...)
+	queryArgs = append(queryArgs, limit)
 	rows, err := database.QueryContext(ctx,
 		with+`SELECT d.id`+from+` WHERE 1=1
 			AND d.kind=? AND EXISTS (
 				SELECT 1 FROM json_each(d.subjects) WHERE value=?
-			)`+predicate+order,
+			)
+			AND d.id IN (SELECT value FROM json_each(?))`+predicate+order+` LIMIT ?`,
 		queryArgs...,
 	)
 	if err != nil {
@@ -337,13 +351,7 @@ func (gateway Gateway) textCandidates(
 		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		if _, exists := eligible[id]; !exists {
-			continue
-		}
 		ranked = append(ranked, searchapp.RankedID{ID: id, Rank: len(ranked) + 1})
-		if len(ranked) == limit {
-			break
-		}
 	}
 	return ranked, rows.Err()
 }
