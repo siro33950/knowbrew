@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -69,6 +68,127 @@ type incrementalCommitRunner struct {
 	secondStarted chan struct{}
 	releaseSecond chan struct{}
 	startOnce     sync.Once
+}
+
+type phaseOrderingRunner struct {
+	first,
+	phaseSame,
+	phasePartial,
+	phaseOpposed,
+	later,
+	target string
+	active      atomic.Int32
+	maximum     atomic.Int32
+	mu          sync.Mutex
+	laterCalls  int
+	completions []string
+}
+
+type preferredCurrentCandidateFinder struct {
+	preferred string
+}
+
+type brewScenarioResult struct {
+	graph       string
+	maximum     int32
+	laterCalls  int
+	completions []string
+}
+
+func (finder preferredCurrentCandidateFinder) FindCandidates(
+	_ context.Context,
+	_, _ string,
+	_ int,
+	allowed []string,
+) ([]string, error) {
+	if slices.Contains(allowed, finder.preferred) {
+		return []string{finder.preferred}, nil
+	}
+	if len(allowed) == 0 {
+		return nil, nil
+	}
+	current := append([]string(nil), allowed...)
+	slices.Sort(current)
+	return current[:1], nil
+}
+
+func (runner *phaseOrderingRunner) Run(
+	_ context.Context,
+	task agent.Task,
+	key,
+	_ string,
+) (agent.RunResult, error) {
+	current := runner.active.Add(1)
+	defer runner.active.Add(-1)
+	for {
+		maximum := runner.maximum.Load()
+		if current <= maximum || runner.maximum.CompareAndSwap(maximum, current) {
+			break
+		}
+	}
+	var output json.RawMessage
+	var delay time.Duration
+	switch task {
+	case agent.TaskBrewGroup:
+		output = json.RawMessage(fmt.Sprintf(
+			`{"groups":[{"knowledge_ids":[%q]},{"knowledge_ids":[%q,%q,%q,%q]},{"knowledge_ids":[%q]}]}`,
+			runner.first,
+			"kn-phase-first", runner.phaseSame, runner.phasePartial, runner.phaseOpposed,
+			runner.later,
+		))
+	case agent.TaskBrewCompare:
+		delay = 5 * time.Millisecond
+		switch key {
+		case runner.phaseSame:
+			output = json.RawMessage(`{"judgment":{"kind":"same","target_id":null,"draft":null}}`)
+		case runner.phasePartial:
+			output = json.RawMessage(
+				`{"judgment":{"kind":"partial","target_id":null,"draft":{"type":"property","subject":"knowbrew","statement":"Complete phase two fact.","rationale":"Combined in phase two."}}}`,
+			)
+		case runner.phaseOpposed:
+			output = json.RawMessage(`{"judgment":{"kind":"opposed","target_id":null,"draft":null}}`)
+		default:
+			return agent.RunResult{}, fmt.Errorf("unexpected Phase 2 input %s", key)
+		}
+	case agent.TaskBrewRelate:
+		switch key {
+		case runner.first:
+			delay = 80 * time.Millisecond
+			output = json.RawMessage(fmt.Sprintf(
+				`{"judgment":{"kind":"partial","target_id":%q,"draft":{"type":"property","subject":"knowbrew","statement":"Merged existing and first facts.","rationale":"Combined in phase three."}}}`,
+				runner.target,
+			))
+		case runner.phaseOpposed:
+			delay = 20 * time.Millisecond
+			output = json.RawMessage(
+				`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+			)
+		case runner.later:
+			runner.mu.Lock()
+			runner.laterCalls++
+			call := runner.laterCalls
+			runner.mu.Unlock()
+			if call == 1 {
+				delay = time.Millisecond
+				output = json.RawMessage(fmt.Sprintf(
+					`{"judgment":{"kind":"same","target_id":%q,"draft":null}}`, runner.target,
+				))
+			} else {
+				output = json.RawMessage(
+					`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+				)
+			}
+		default:
+			return agent.RunResult{}, fmt.Errorf("unexpected Phase 3 conclusion %s", key)
+		}
+	default:
+		return agent.RunResult{}, fmt.Errorf("unexpected task %s", task)
+	}
+	time.Sleep(delay)
+	runner.mu.Lock()
+	runner.completions = append(runner.completions, fmt.Sprintf("%s:%s", task, key))
+	runner.mu.Unlock()
+	return agent.RunResult{Output: output}, nil
 }
 
 func (runner *incrementalCommitRunner) Run(
@@ -641,8 +761,36 @@ func TestPhase3SkipsLLMWithoutCandidatesAndOrganizesInputAsHead(t *testing.T) {
 func TestParallelAndSequentialBrewProduceSameRetainedKnowledgeGraph(t *testing.T) {
 	sequential := runCrossCuttingBrewScenario(t, 1)
 	parallel := runCrossCuttingBrewScenario(t, 4)
-	if sequential != parallel {
-		t.Fatalf("parallel Brew differs from sequential Brew:\nsequential: %s\nparallel:   %s", sequential, parallel)
+	if sequential.maximum != 1 {
+		t.Fatalf("sequential maximum LLM calls = %d", sequential.maximum)
+	}
+	if parallel.maximum < 2 {
+		t.Fatalf("parallel maximum LLM calls = %d", parallel.maximum)
+	}
+	for _, result := range []brewScenarioResult{sequential, parallel} {
+		if result.laterCalls != 2 {
+			t.Fatalf("later Phase 3 calls = %d", result.laterCalls)
+		}
+		for _, inputID := range []string{"kn-phase-same", "kn-phase-partial", "kn-phase-opposed"} {
+			if !slices.Contains(result.completions, fmt.Sprintf("%s:%s", agent.TaskBrewCompare, inputID)) {
+				t.Fatalf("Phase 2 completion for %s is missing: %#v", inputID, result.completions)
+			}
+		}
+	}
+	firstCompletion := slices.Index(
+		parallel.completions, fmt.Sprintf("%s:%s", agent.TaskBrewRelate, "kn-stable-first"),
+	)
+	laterCompletion := slices.Index(
+		parallel.completions, fmt.Sprintf("%s:%s", agent.TaskBrewRelate, "kn-later"),
+	)
+	if laterCompletion < 0 || firstCompletion < 0 || laterCompletion >= firstCompletion {
+		t.Fatalf("parallel completion order was not perturbed: %#v", parallel.completions)
+	}
+	if sequential.graph != parallel.graph {
+		t.Fatalf(
+			"parallel Brew differs from sequential Brew:\nsequential: %s\nparallel:   %s",
+			sequential.graph, parallel.graph,
+		)
 	}
 }
 
@@ -1120,57 +1268,33 @@ func newActionOutput(id string) json.RawMessage {
 	))
 }
 
-func runCrossCuttingBrewScenario(t *testing.T, concurrency int) string {
+func runCrossCuttingBrewScenario(t *testing.T, concurrency int) brewScenarioResult {
 	t.Helper()
 	root := t.TempDir()
 	dataStore, repository := newBrewStore(t, root, "knowbrew")
 	base := time.Date(2026, 8, 25, 0, 0, 0, 0, time.UTC)
-	targetIDs := []string{"kn-same-head", "kn-partial-head", "kn-opposed-head"}
-	for index, id := range targetIDs {
-		seedKnowledge(
-			t, dataStore, repository, id, "knowbrew", "Existing "+id+".",
-			base.Add(time.Duration(index)*time.Minute), true,
-		)
+	target := seedKnowledge(
+		t, dataStore, repository, "kn-existing-head", "knowbrew", "Existing fact.", base, true,
+	)
+	inputIDs := []string{
+		"kn-stable-first",
+		"kn-phase-first", "kn-phase-same", "kn-phase-partial", "kn-phase-opposed",
+		"kn-later",
 	}
-	inputIDs := []string{"kn-new", "kn-same", "kn-partial", "kn-opposed", "kn-invalid"}
 	for index, id := range inputIDs {
 		seedKnowledge(
 			t, dataStore, repository, id, "knowbrew", "Input "+id+".",
-			base.Add(time.Duration(index+10)*time.Minute), false,
+			base.Add(time.Duration(index+1)*time.Minute), false,
 		)
 	}
-	inputPaths := make([]string, 0, len(inputIDs))
-	for _, id := range inputIDs {
-		path, err := dataStore.KnowledgePath(id)
-		if err != nil {
-			t.Fatal(err)
-		}
-		inputPaths = append(inputPaths, path)
+	runner := &phaseOrderingRunner{
+		first: "kn-stable-first", phaseSame: "kn-phase-same",
+		phasePartial: "kn-phase-partial", phaseOpposed: "kn-phase-opposed",
+		later: "kn-later", target: target.Knowledge.ID,
 	}
-	runner := crossCuttingRunner{
-		ids: inputIDs,
-		judgments: map[string]json.RawMessage{
-			"kn-new": json.RawMessage(
-				`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
-			),
-			"kn-same": json.RawMessage(
-				`{"judgment":{"kind":"same","target_id":"kn-same-head","draft":null}}`,
-			),
-			"kn-partial": json.RawMessage(
-				`{"judgment":{"kind":"partial","target_id":"kn-partial-head","draft":{"type":"property","subject":"knowbrew","statement":"Merged partial claim.","rationale":"Combined evidence."}}}`,
-			),
-			"kn-opposed": json.RawMessage(
-				`{"judgment":{"kind":"opposed","target_id":"kn-opposed-head","draft":null}}`,
-			),
-			"kn-invalid": json.RawMessage(
-				`{"judgment":{"kind":"invalid","target_id":null,"draft":null}}`,
-			),
-		},
-	}
-	finder := &fixedCandidateFinder{results: map[string][]string{"knowbrew": targetIDs}}
 	summary, err := (Service{
 		Settings: Settings{Concurrency: concurrency}, Repository: repository,
-		Runner: runner, Candidates: finder,
+		Runner: runner, Candidates: preferredCurrentCandidateFinder{preferred: target.Knowledge.ID},
 	}).Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -1179,12 +1303,19 @@ func runCrossCuttingBrewScenario(t *testing.T, concurrency int) string {
 		!slices.Equal(summary.ChangedSubjects, []string{"knowbrew"}) {
 		t.Fatalf("summary = %#v", summary)
 	}
-	for index, path := range inputPaths {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("input %s was not retained at %s: %v", inputIDs[index], path, err)
+	for _, id := range inputIDs {
+		if _, err := dataStore.FindKnowledge(id); err != nil {
+			t.Fatalf("input %s was not retained: %v", id, err)
 		}
 	}
-	return logicalKnowledgeGraph(t, repository)
+	runner.mu.Lock()
+	laterCalls := runner.laterCalls
+	completions := append([]string(nil), runner.completions...)
+	runner.mu.Unlock()
+	return brewScenarioResult{
+		graph: logicalKnowledgeGraph(t, repository), maximum: runner.maximum.Load(),
+		laterCalls: laterCalls, completions: completions,
+	}
 }
 
 func logicalKnowledgeGraph(t *testing.T, repository Repository) string {
