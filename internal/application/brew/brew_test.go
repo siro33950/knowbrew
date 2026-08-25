@@ -99,12 +99,15 @@ func (finder *fixedCandidateFinder) FindCandidates(
 
 type recordingSearchIndex struct {
 	calls int
-	err   error
+	errs  []error
 }
 
 func (index *recordingSearchIndex) Sync(context.Context) ([]diagnostic.Warning, error) {
 	index.calls++
-	return nil, index.err
+	if index.calls <= len(index.errs) {
+		return nil, index.errs[index.calls-1]
+	}
+	return nil, nil
 }
 
 func (runner *subjectRunner) Run(
@@ -200,17 +203,47 @@ func TestB012SubjectlessKnowledgeIsNotSelected(t *testing.T) {
 	}
 }
 
-func TestBrewSynchronizesSearchIndexAfterCompletionAndWarnsOnFailure(t *testing.T) {
-	_, repository := newBrewStore(t, t.TempDir(), "knowbrew")
-	index := &recordingSearchIndex{err: errors.New("index unavailable")}
+func TestBrewStopsBeforeProcessingWhenInitialSearchIndexSyncFails(t *testing.T) {
+	dataStore, repository := newBrewStore(t, t.TempDir(), "knowbrew")
+	input := seedKnowledge(
+		t, dataStore, repository, "kn-input", "knowbrew", "Draft fact.", time.Now().UTC(), false,
+	)
+	runner := &subjectRunner{outputs: map[string]json.RawMessage{
+		"knowbrew": newActionOutput(input.Knowledge.ID),
+	}}
+	index := &recordingSearchIndex{errs: []error{errors.New("index unavailable")}}
+	service := Service{Repository: repository, Runner: runner, SearchIndex: index}
+
+	_, err := service.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "synchronize search index before brew") {
+		t.Fatalf("brew error = %v", err)
+	}
+	if index.calls != 1 {
+		t.Fatalf("search index sync calls = %d, want 1", index.calls)
+	}
+	if runner.calls != 0 {
+		t.Fatalf("runner calls = %d, want 0", runner.calls)
+	}
+}
+
+func TestBrewSynchronizesSearchIndexBeforeProcessingAndWarnsOnFinalFailure(t *testing.T) {
+	dataStore, repository := newBrewStore(t, t.TempDir(), "knowbrew")
+	input := seedKnowledge(
+		t, dataStore, repository, "kn-input", "knowbrew", "Draft fact.", time.Now().UTC(), false,
+	)
+	runner := &subjectRunner{outputs: map[string]json.RawMessage{
+		"knowbrew": newActionOutput(input.Knowledge.ID),
+	}}
+	index := &recordingSearchIndex{errs: []error{nil, errors.New("index unavailable")}}
 	service := Service{Repository: repository, SearchIndex: index}
+	service.Runner = runner
 
 	summary, err := service.Run(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if index.calls != 1 {
-		t.Fatalf("search index sync calls = %d, want 1", index.calls)
+	if index.calls != 2 {
+		t.Fatalf("search index sync calls = %d, want 2", index.calls)
 	}
 	if len(summary.Warnings) != 1 ||
 		!strings.Contains(summary.Warnings[0].Message, "index unavailable") {

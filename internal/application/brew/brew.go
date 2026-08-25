@@ -99,6 +99,13 @@ func (service Service) RunWithOptions(ctx context.Context, options Options) (Sum
 			return summary, reconcileErr
 		}
 	}
+	if service.SearchIndex != nil {
+		warnings, syncErr := service.SearchIndex.Sync(ctx)
+		diagnostic.Add(&summary.Warnings, display, warnings...)
+		if syncErr != nil {
+			return summary, fmt.Errorf("synchronize search index before brew: %w", syncErr)
+		}
+	}
 	documents, warnings, err := service.Repository.ListKnowledge()
 	diagnostic.Add(&summary.Warnings, display, warnings...)
 	if err != nil {
@@ -183,7 +190,7 @@ func (service Service) RunWithOptions(ctx context.Context, options Options) (Sum
 	if err := ctx.Err(); err != nil {
 		return summary, err
 	}
-	if service.SearchIndex != nil {
+	if service.SearchIndex != nil && len(summary.ChangedSubjects) > 0 {
 		warnings, syncErr := service.SearchIndex.Sync(ctx)
 		diagnostic.Add(&summary.Warnings, display, warnings...)
 		if syncErr != nil {

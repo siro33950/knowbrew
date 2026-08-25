@@ -325,9 +325,15 @@ func newBrewCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			encoder, encoderErr := embeddingadapter.Open(cfg.Root, cfg.Embedding)
+			gateway := query.Gateway{Store: repository.Store, Encoder: encoder}
+			synchronizer := query.Synchronizer{
+				Service: searchapp.Service{Gateway: gateway}, Encoder: encoder,
+			}
 			service := brew.Service{
 				Settings: brew.Settings{
 					Concurrency: cfg.Draw.Concurrency,
+					BatchSize:   cfg.Brew.BatchSize,
 					Backend:     cfg.LLM.Backend,
 					Model:       cfg.LLM.BrewModel,
 				},
@@ -338,9 +344,16 @@ func newBrewCommand() *cobra.Command {
 				Claimer: runlock.FileClaimer{
 					Root: cfg.Root, Namespace: "subject-claims",
 				},
-				SearchIndex: drawSearchIndex{Config: cfg, Store: repository.Store},
+				SearchIndex: synchronizer,
+				Candidates:  gateway,
 			}
-			summary, err := service.RunWithOptions(command.Context(), options)
+			summary, runErr := service.RunWithOptions(command.Context(), options)
+			if encoderErr != nil {
+				diagnostic.Add(&summary.Warnings, display,
+					diagnostic.FromError("embedding", encoderErr),
+				)
+			}
+			err = errors.Join(runErr, synchronizer.Close())
 			if err != nil {
 				display.Abort()
 				return err

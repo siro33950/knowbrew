@@ -38,7 +38,7 @@ Phase 1から3のLLM呼び出しは集合間で並行に進めるが、永続化
 
 `internal/application/brew/ports.go` に、対象Subject、結論のstatement、branchごとの上限、および照合対象のKnowledge ID集合から候補IDを返す `CandidateFinder` を置く。head判定はDomainの不変条件であるため、applicationがRepositoryのsnapshotへ `domain.KnowledgeHeadsBySubject` を適用して現行head IDを求め、その集合をportへ渡す。portが持つ責務は、渡された集合の内側で全文検索上位200件とベクトル検索上位200件を選び順位を付けて返すことだけであり、公開検索の表示件数上限やRRF結果は用いない。applicationは返されたIDをRepositoryの正本へ解決し、LLMへ渡す候補から `feedstocks` と `supersedes` を除く。
 
-`internal/adapters/query/gateway.go` がこのportを実装する。候補は対象Subjectに一致し、整理済みで、applicationから渡された現行head IDの集合に含まれるものへ限定する。adapterはsuccessor連鎖やindexのstatusからhead性を導出せず、Domain不変条件を再実装しない（`docs/Architecture.md` のBoundary rules）。全文検索branchはBM25順、ベクトルbranchは `EncodeQuery` とcosine距離順でそれぞれ200件を取得する。和集合は、両branchの小さい方の順位、全文検索順位、ベクトル順位、Knowledge IDの順で整列し、片方にない順位は末尾として扱う。Brew開始時に検索indexを同期し、Brew中は同じencoderとindexを再利用し、完了後に成功した変更を既存どおり再同期する。公開検索の `MaximumLimit = 100` は利用者向け契約として維持し、Brew内部の200件上限には適用しない。
+`internal/adapters/query/gateway.go` がこのportを実装する。候補は対象Subjectに一致し、整理済みで、applicationから渡された現行head IDの集合に含まれるものへ限定する。adapterはsuccessor連鎖やindexのstatusからhead性を導出せず、Domain不変条件を再実装しない（`docs/Architecture.md` のBoundary rules）。全文検索branchはBM25順、ベクトルbranchは `EncodeQuery` とcosine距離順でそれぞれ200件を取得する。和集合は、両branchの小さい方の順位、全文検索順位、ベクトル順位、Knowledge IDの順で整列し、片方にない順位は末尾として扱う。embeddingが無効、encoderを開けない、またはベクトル検索に失敗した場合は、全文検索branchだけの順位を返す。Brew開始時に検索indexを同期し、Brew中は同じencoderとindexを再利用し、完了後に成功した変更を既存どおり再同期する。公開検索の `MaximumLimit = 100` は利用者向け契約として維持し、Brew内部の200件上限には適用しない。
 
 #### CLIバックエンドへプロンプトをstdinで渡す
 
@@ -120,5 +120,5 @@ Phase 3のLLM出力が参照できる関係先は、渡した候補の現行head
 - Phase 1の評価は50件の一標本であり、異なるbatchへ分かれた関連入力を直接同じ意味集合へ入れることはできない。Phase 3で既存headとして再照合できるまでは別集合として進むため、batch境界での関係取りこぼしがB-003または並行／逐次一致を崩す可能性が残る。
 - 候補和集合の94.6%という再現率は未整理Knowledge 10,000件を母集団にした測定であり、実際の整理済みhead集合では未測定である。head集合で順位分布が異なる場合、関係先が200件外へ落ちてR-009の根拠が成立しない可能性がある。
 - 既定timeoutの根拠はPhase 1の50件実測83.5秒だけであり、Phase 2とPhase 3の1回あたり所要時間は未測定である。両Phaseの実測が3分に近い場合、既定値のままではR-002を満たせない。決定に必要な観測は、既定batch sizeでのPhase 2判定1回とPhase 3判定1回の所要時間である。
-- Phase 3の候補生成は全文検索とベクトル検索の和集合を前提としており、R-009の根拠である再現率94.6%はその和集合の実測である。embeddingが無効または利用不能な環境では和集合が成立せず、全文検索単独の85.7%まで落ちる。この場合の観測可能な結果はRequirementsとBehaviorが定めていない。
+- Phase 3の候補生成は全文検索とベクトル検索の和集合を前提としており、R-009の根拠である再現率94.6%はその和集合の実測である。embeddingが無効または利用不能な環境では、処理は継続するが全文検索単独の85.7%まで再現率が落ちる。
 - 検証記録のV5（並行結果と逐次結果の一致）とV6（生成planのDomain制約適合）は未実施である。安定順序と集合単位の再評価がB-005を満たさない、またはPhase別schemaと出力検証がR-012〜R-014の違反を除去しきれない可能性が残る。
