@@ -157,6 +157,17 @@ func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	prompt := runner.prompts["knowbrew"]
+	if !strings.Contains(prompt, input.Knowledge.EstablishedBy) {
+		t.Fatalf("prompt is missing input feedstock %s", input.Knowledge.EstablishedBy)
+	}
+	if strings.Contains(prompt, "fs-kn-head-") {
+		t.Fatal("prompt exposes organized head feedstocks")
+	}
+	for _, required := range []string{"must not be the input itself", "share a feedstock"} {
+		if !strings.Contains(prompt, required) {
+			t.Fatalf("prompt is missing constraint %q", required)
+		}
+	}
 	for index := range 36 {
 		id := fmt.Sprintf("kn-head-%02d", index)
 		if !strings.Contains(prompt, id) {
@@ -176,6 +187,34 @@ func TestB020BrewPromptContainsEveryOrganizedHead(t *testing.T) {
 	}
 	if len(file.Knowledge.Feedstocks) != 2 {
 		t.Fatalf("target evidence = %#v", file.Knowledge.Feedstocks)
+	}
+}
+
+func TestB015SubjectPromptOmitsOrganizedHeadOrigins(t *testing.T) {
+	root := t.TempDir()
+	dataStore, repository := newBrewStore(t, root, "knowbrew")
+	base := time.Now().UTC().Add(-time.Hour)
+	input := seedKnowledge(
+		t, dataStore, repository, "kn-input", "knowbrew", "Input fact.", base.Add(time.Minute), false,
+	)
+	head := seedKnowledge(
+		t, dataStore, repository, "kn-head", "knowbrew", "Existing fact.", base, true,
+	)
+	head.Knowledge.Supersedes = []string{"kn-predecessor"}
+
+	prompt, _, err := subjectPrompt(repository, SubjectSnapshot{
+		Subject: "knowbrew", Inputs: []domain.KnowledgeRecord{input}, Heads: []domain.KnowledgeRecord{head},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(prompt, input.Knowledge.EstablishedBy) {
+		t.Fatalf("prompt is missing input feedstock %s", input.Knowledge.EstablishedBy)
+	}
+	for _, forbidden := range []string{head.Knowledge.EstablishedBy, `"supersedes"`, "kn-predecessor"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("prompt exposes organized head origin %q", forbidden)
+		}
 	}
 }
 

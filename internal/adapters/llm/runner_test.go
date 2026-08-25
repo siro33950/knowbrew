@@ -384,7 +384,9 @@ func TestClippedAPIPreservesUTF8(t *testing.T) {
 }
 
 func TestClaudeExtractAndBrewExposeNoTools(t *testing.T) {
-	for _, task := range []Task{TaskExtract, TaskBrew} {
+	for _, task := range []Task{
+		TaskExtract, TaskBrew, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
+	} {
 		if allowed := claudeAllowedTools("/bin/knowbrew", task); len(allowed) != 0 {
 			t.Fatalf("%s permissions = %#v", task, allowed)
 		}
@@ -448,6 +450,9 @@ exit 9
 		{task: TaskDraw, wantModel: "draw-fast", wantEffort: "low"},
 		{task: TaskExtract, wantModel: "extract-quality", wantEffort: "high"},
 		{task: TaskBrew, wantModel: "brew-quality", wantEffort: "max"},
+		{task: TaskBrewGroup, wantModel: "brew-quality", wantEffort: "max"},
+		{task: TaskBrewCompare, wantModel: "brew-quality", wantEffort: "max"},
+		{task: TaskBrewRelate, wantModel: "brew-quality", wantEffort: "max"},
 		{task: TaskDistillSelect, wantModel: "distill-quality", wantEffort: "high"},
 		{task: TaskDistillGenerate, wantModel: "distill-quality", wantEffort: "high"},
 	} {
@@ -509,6 +514,9 @@ exit 9
 		{task: TaskDraw, wantModel: "draw-fast", wantEffort: "low"},
 		{task: TaskExtract, wantModel: "extract-quality", wantEffort: "medium"},
 		{task: TaskBrew, wantModel: "brew-quality", wantEffort: "high"},
+		{task: TaskBrewGroup, wantModel: "brew-quality", wantEffort: "high"},
+		{task: TaskBrewCompare, wantModel: "brew-quality", wantEffort: "high"},
+		{task: TaskBrewRelate, wantModel: "brew-quality", wantEffort: "high"},
 		{task: TaskDistillSelect, wantModel: "distill-quality", wantEffort: "max"},
 		{task: TaskDistillGenerate, wantModel: "distill-quality", wantEffort: "max"},
 	} {
@@ -530,8 +538,7 @@ exit 9
 			t.Fatalf("%s arguments = %#v, want --model %s", test.task, args, test.wantModel)
 		}
 		wantSandbox := "workspace-write"
-		if test.task == TaskExtract || test.task == TaskBrew ||
-			test.task == TaskDistillSelect || test.task == TaskDistillGenerate {
+		if isReadOnlyTask(test.task) {
 			wantSandbox = "read-only"
 		}
 		if !containsArgumentPair(args, "--sandbox", wantSandbox) {

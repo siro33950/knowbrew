@@ -14,6 +14,9 @@ const (
 	TaskDraw            Task = "draw"
 	TaskExtract         Task = "extract"
 	TaskBrew            Task = "brew"
+	TaskBrewGroup       Task = "brew_group"
+	TaskBrewCompare     Task = "brew_compare"
+	TaskBrewRelate      Task = "brew_relate"
 	TaskDistillSelect   Task = "distill_select"
 	TaskDistillGenerate Task = "distill_generate"
 )
@@ -34,12 +37,23 @@ type RunResult struct {
 
 type knowledgeTypesContextKey struct{}
 
+type knowledgeIDChoicesContextKey struct{}
+
 func WithKnowledgeTypes(ctx context.Context, values []string) context.Context {
 	return context.WithValue(ctx, knowledgeTypesContextKey{}, append([]string(nil), values...))
 }
 
 func KnowledgeTypesFromContext(ctx context.Context) []string {
 	values, _ := ctx.Value(knowledgeTypesContextKey{}).([]string)
+	return append([]string(nil), values...)
+}
+
+func WithKnowledgeIDChoices(ctx context.Context, values []string) context.Context {
+	return context.WithValue(ctx, knowledgeIDChoicesContextKey{}, append([]string(nil), values...))
+}
+
+func KnowledgeIDChoicesFromContext(ctx context.Context) []string {
+	values, _ := ctx.Value(knowledgeIDChoicesContextKey{}).([]string)
 	return append([]string(nil), values...)
 }
 
