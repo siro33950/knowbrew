@@ -1000,6 +1000,41 @@ func TestKnowledgeSearchBuildsIndex(t *testing.T) {
 	}
 }
 
+func TestBrewFallsBackToTextIndexWhenEmbeddingCannotOpen(t *testing.T) {
+	rootDir := t.TempDir()
+	configPath := filepath.Join(t.TempDir(), "config.toml")
+	missingModel := filepath.Join(t.TempDir(), "missing-model")
+	configData := "root = " + quoteTOML(rootDir) + "\n\n" + llmConfigSection + "\n" +
+		"[embedding]\nmodel = \"custom\"\npath = " + quoteTOML(missingModel) + "\n"
+	if err := os.WriteFile(configPath, []byte(configData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(config.ConfigEnvironment, configPath)
+
+	var output bytes.Buffer
+	command := newRootCommand()
+	command.SetOut(&output)
+	command.SetArgs([]string{"brew"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var summary struct {
+		Warnings []struct {
+			Path string `json:"path"`
+		} `json:"warnings"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &summary); err != nil {
+		t.Fatal(err)
+	}
+	if len(summary.Warnings) != 1 || summary.Warnings[0].Path != "embedding" {
+		t.Fatalf("warnings = %#v", summary.Warnings)
+	}
+	indexPath := filepath.Join(rootDir, ".knowbrew", "state", "index.sqlite")
+	if _, err := os.Stat(indexPath); err != nil {
+		t.Fatalf("brew did not create the text index at %s: %v", indexPath, err)
+	}
+}
+
 // llmConfigSection writes the [llm] table with both Draw stage keys, which
 // configuration loading requires.
 const llmConfigSection = "[llm]\nbackend = \"claude-cli\"\n" +

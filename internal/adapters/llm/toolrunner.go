@@ -16,6 +16,7 @@ import (
 
 	"github.com/siro33950/knowbrew/internal/adapters/config"
 	"github.com/siro33950/knowbrew/internal/adapters/invocation/state"
+	"github.com/siro33950/knowbrew/internal/application/agent"
 )
 
 type ToolRunner struct {
@@ -77,7 +78,7 @@ func (runner *ToolRunner) Run(
 		return RunResult{}, err
 	}
 	tools := toolSchemas(task, typeNames)
-	schema := resultSchema(task, typeNames)
+	schema := resultSchema(task, typeNames, agent.KnowledgeIDChoicesFromContext(ctx))
 	var usage Usage
 	for round := 0; round < 64; round++ {
 		message, roundUsage, err := runner.complete(runContext, task, messages, tools, schema)
@@ -286,8 +287,14 @@ func toolSystemPrompt(task Task) string {
 	if task == TaskExtract {
 		return "Extract independently maintainable Knowledge drafts from only the supplied dialogue and context. Return only the required structured result. Never call tools or edit files."
 	}
-	if task == TaskBrew {
-		return "Organize every supplied unorganized Knowledge input against the complete supplied Subject snapshot. Return exactly one action per input. Never call tools or edit files."
+	if task == TaskBrewGroup {
+		return "Partition every supplied unorganized Knowledge ID into exactly one semantic group. Return only the required structured result. Never call tools or edit files."
+	}
+	if task == TaskBrewCompare {
+		return "Compare exactly one Knowledge input with exactly one current conclusion. Never choose opposed when they share a source feedstock, and never relate a Knowledge record to itself. Return only the required structured result. Never call tools or edit files."
+	}
+	if task == TaskBrewRelate {
+		return "Judge exactly one current conclusion against only the supplied candidate IDs. Never select the conclusion itself, and never choose opposed when they share a source feedstock. Return only the required structured result. Never call tools or edit files."
 	}
 	if task == TaskDistillSelect {
 		return "Select only supplied invocation-local Knowledge references that can support the supplied document Template. Return only the required structured result. Never call tools or edit files."
@@ -299,8 +306,7 @@ func toolSystemPrompt(task Task) string {
 }
 
 func toolSchemas(task Task, typeNames []string) []map[string]any {
-	if task == TaskExtract || task == TaskBrew ||
-		task == TaskDistillSelect || task == TaskDistillGenerate {
+	if isReadOnlyTask(task) {
 		return nil
 	}
 	if task == TaskDraw {
@@ -318,8 +324,7 @@ func toolSchemas(task Task, typeNames []string) []map[string]any {
 }
 
 func toolAllowed(task Task, name string) bool {
-	if task == TaskExtract || task == TaskBrew ||
-		task == TaskDistillSelect || task == TaskDistillGenerate {
+	if isReadOnlyTask(task) {
 		return false
 	}
 	if task == TaskDraw {

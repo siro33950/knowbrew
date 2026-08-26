@@ -19,12 +19,14 @@ type Repository interface {
 	LoadMasters(string) ([]domain.MasterEntry, []diagnostic.Warning, error)
 	KnowledgeTypes() ([]domain.MasterEntry, error)
 	ListKnowledge() ([]KnowledgeDocument, []diagnostic.Warning, error)
+	FindKnowledge(string) (KnowledgeDocument, error)
 	Transaction(context.Context, func(Transaction) error) error
 	ReadWritingGuide(string) (string, bool, error)
 }
 
 type Settings struct {
 	Concurrency int
+	BatchSize   int
 	Backend     string
 	Model       string
 }
@@ -39,6 +41,10 @@ type Claimer interface {
 
 type SearchIndex interface {
 	Sync(context.Context) ([]diagnostic.Warning, error)
+}
+
+type CandidateFinder interface {
+	FindCandidates(context.Context, string, string, int, []string) ([]string, error)
 }
 
 type Progress interface {
@@ -58,6 +64,7 @@ type Service struct {
 	Progress    Progress
 	Claimer     Claimer
 	SearchIndex SearchIndex
+	Candidates  CandidateFinder
 }
 
 type silentProgress struct{}

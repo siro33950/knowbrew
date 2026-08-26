@@ -45,8 +45,12 @@ knowbrew init
 未整理Knowledgeを抽出します。生の対話はソースログに置いたままで、
 抽出完了後の後続工程では必要ありません。
 
-**`brew`** はセッションログを読まず、保存済みKnowledgeをsubject単位で整理します。
-新しい主張とそのsubjectの現行Knowledge head全件を比較し、保持・統合・置換・破棄します。
+**`brew`** はセッションログを読まず、保存済みKnowledgeを整理します。subjectごとの
+未整理レコードを上限付きの意味集合へ分け、集合内のレコードを比較した後、各結論を
+全文検索とベクトル検索で選んだ現行Knowledge head候補と比較します。独立した集合は、
+同じsubject内でも複数のLLMワーカーを使えます。すべての入力ファイルは現行・
+superseded・invalidatedのいずれかとして残り、partialな統合だけが新しいKnowledgeを
+作ります。
 
 **承認するのはあなた** — Brew後の整理済みknowledgeも `approved` が未チェックです。
 Obsidian でチェックするか、Markdown を `approved: true` に書き換えてください。
@@ -142,7 +146,9 @@ knowbrew show <feedstock-id> --raw # 元の対話そのもの
 ```
 
 キーワードは `--` の後に書きます。キーワードありなら関連度順、なしなら新しい順に
-なるため、`feedstock` はそのまま作業の時系列として読めます。
+なるため、`feedstock` はそのまま作業の時系列として読めます。3文字以上のキーワードは
+連続する3文字の部分文字列に分けて照合します。複数キーワードはOR条件なので、どれかの
+キーワードの部分文字列に一致すれば候補になります。3文字未満は文字列の部分一致です。
 
 意味検索が有効なら、キーワード付き検索は FTS5 とベクトル検索を並行実行し、RRFで
 順位を統合します。knowledge は Claim だけ、feedstock は Summary だけをベクトル化
@@ -239,12 +245,15 @@ draw_draft_effort = "low" # 反復する分類処理: initの既定は low
 draw_extract_effort = ""  # 空ならバックエンド/ユーザーの既定に従う
 brew_effort = ""          # 空ならバックエンド/ユーザーの既定に従う
 distill_effort = "high"   # 文書の選別・生成
-timeout = "5m"
+timeout = "3m"
 
 [draw]
-concurrency = 5           # 並列LLMワーカー数
+concurrency = 5           # DrawとBrewの並列LLMワーカー数
 context_turns = 3         # 抽出時に渡す先行ターン数
 max_context_turns = 20    # 上限付きのフォールバック窓
+
+[brew]
+batch_size = 50           # 意味集合へ分ける1プロンプトあたりの未整理レコード上限
 
 [context]
 max_tokens = 2000         # 注入する文書本文の上限（近似トークン数）
@@ -271,6 +280,10 @@ Drawは2段構成で、段ごとにmodelとeffortを指定します。旧`draw_m
 移行案内付きのエラーになります。`knowbrew init`を実行すれば書き換えられ、旧値が
 `draw_draft_*`へ、Brewの値が`draw_extract_*`へ引き継がれます。
 
+`[draw] concurrency` はBrew全体のLLMワーカー上限にも使います。`[brew] batch_size` は
+最初の意味集合分割で1回のプロンプトへ渡す件数を制限し、既存設定にこのsectionが
+なければ50になります。
+
 1つのsourceは複数ディレクトリにまたがる論理的な集合です。`init`はCodexの通常
 セッションとアーカイブ済みセッションの両方を設定します。feedstockは物理パスを
 保存しないため、設定済みディレクトリ間でセッションが移動しても`show --raw`、
@@ -295,8 +308,9 @@ knowbrew 自身のフックは即時終了するため、DrawやKnowledge検索�
 
 `init` では、日本語推奨のRuri・英語推奨のSnowflake・品質優先のQwen3・全文検索
 のみ、の4つから選びます。管理対象のモデルと実行環境は knowbrew が取得・固定し、
-`.knowbrew/state/models/` に置きます。設定済みの管理モデルや自前モデルが利用不能な
-場合、エラーを隠して全文検索へ切り替えることはありません。
+`.knowbrew/state/models/` に置きます。検索コマンドは、設定済みのモデルが利用不能なら
+エラーを返します。Brewはencoderを開始できない場合にwarningを記録して全文検索だけで
+候補生成を続け、実行中のベクトル検索が失敗した場合も全文検索候補で続行します。
 
 自前モデルは `model = "custom"` とし、`manifest.json` を含むディレクトリを
 `path` に指定します。manifest の共通必須項目は `id`・`backend`・`dimension`・

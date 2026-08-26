@@ -42,14 +42,22 @@ func (runner *fixedPipelineRunner) Run(
 		return agent.RunResult{Output: json.RawMessage(
 			`{"knowledge":[{"type":"property","subject":"knowbrew","statement":"Knowbrew retains durable meaning after its source log is removed.","rationale":""}]}`,
 		)}, nil
-	case agent.TaskBrew:
+	case agent.TaskBrewGroup:
 		if runner.brewKnowledgeID == "" {
 			return agent.RunResult{}, fmt.Errorf("brew Knowledge ID is not configured")
 		}
 		return agent.RunResult{Output: json.RawMessage(fmt.Sprintf(
-			`{"actions":[{"knowledge_id":%q,"resolution":{"kind":"new","knowledge_ids":[],"draft":null}}]}`,
+			`{"groups":[{"knowledge_ids":[%q]}]}`,
 			runner.brewKnowledgeID,
 		))}, nil
+	case agent.TaskBrewCompare:
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","draft":null}}`,
+		)}, nil
+	case agent.TaskBrewRelate:
+		return agent.RunResult{Output: json.RawMessage(
+			`{"judgment":{"kind":"different","target_id":null,"draft":null}}`,
+		)}, nil
 	case agent.TaskDistillSelect:
 		return agent.RunResult{Output: json.RawMessage(`{"knowledge_references":["K001"]}`)}, nil
 	case agent.TaskDistillGenerate:

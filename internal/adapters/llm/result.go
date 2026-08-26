@@ -32,7 +32,7 @@ func knowledgeTypeNames(ctx context.Context, task Task) ([]string, error) {
 	return agent.KnowledgeTypesFromContext(ctx), nil
 }
 
-func resultSchema(task Task, typeNames []string) map[string]any {
+func resultSchema(task Task, typeNames, knowledgeIDChoices []string) map[string]any {
 	switch task {
 	case TaskDraw:
 		return objectSchema(
@@ -55,13 +55,24 @@ func resultSchema(task Task, typeNames []string) map[string]any {
 				},
 			},
 		)
-	case TaskBrew:
+	case TaskBrewGroup:
 		return objectSchema(
-			[]string{"actions"},
-			map[string]any{"actions": map[string]any{
-				"type": "array", "items": organizationActionSchema(typeNames),
+			[]string{"groups"},
+			map[string]any{"groups": map[string]any{
+				"type": "array",
+				"items": objectSchema(
+					[]string{"knowledge_ids"},
+					map[string]any{"knowledge_ids": map[string]any{
+						"type":  "array",
+						"items": knowledgeIDSchema(knowledgeIDChoices),
+					}},
+				),
 			}},
 		)
+	case TaskBrewCompare:
+		return brewComparisonSchema(typeNames)
+	case TaskBrewRelate:
+		return brewRelationSchema(typeNames, knowledgeIDChoices)
 	case TaskDistillSelect:
 		return objectSchema(
 			[]string{"knowledge_references"},
@@ -84,6 +95,67 @@ func resultSchema(task Task, typeNames []string) map[string]any {
 	}
 }
 
+func brewComparisonSchema(typeNames []string) map[string]any {
+	null := map[string]any{"type": "null"}
+	judgment := func(kind string, draft map[string]any) map[string]any {
+		return objectSchema(
+			[]string{"kind", "draft"},
+			map[string]any{
+				"kind":  map[string]any{"type": "string", "enum": []string{kind}},
+				"draft": draft,
+			},
+		)
+	}
+	return objectSchema(
+		[]string{"judgment"},
+		map[string]any{"judgment": map[string]any{"anyOf": []any{
+			judgment("different", null),
+			judgment("same", null),
+			judgment("partial", knowledgeDraftSchema(typeNames)),
+			judgment("opposed", null),
+			judgment("invalid", null),
+		}}},
+	)
+}
+
+func brewRelationSchema(typeNames, knowledgeIDChoices []string) map[string]any {
+	null := map[string]any{"type": "null"}
+	judgment := func(kind string, target, draft map[string]any) map[string]any {
+		return objectSchema(
+			[]string{"kind", "target_id", "draft"},
+			map[string]any{
+				"kind":      map[string]any{"type": "string", "enum": []string{kind}},
+				"target_id": target,
+				"draft":     draft,
+			},
+		)
+	}
+	choices := []any{
+		judgment("different", null, null),
+		judgment("invalid", null, null),
+	}
+	if len(knowledgeIDChoices) > 0 {
+		target := knowledgeIDSchema(knowledgeIDChoices)
+		choices = append(choices,
+			judgment("same", target, null),
+			judgment("partial", target, knowledgeDraftSchema(typeNames)),
+			judgment("opposed", target, null),
+		)
+	}
+	return objectSchema(
+		[]string{"judgment"},
+		map[string]any{"judgment": map[string]any{"anyOf": choices}},
+	)
+}
+
+func knowledgeIDSchema(choices []string) map[string]any {
+	result := map[string]any{"type": "string"}
+	if len(choices) > 0 {
+		result["enum"] = append([]string(nil), choices...)
+	}
+	return result
+}
+
 func knowledgeDraftSchema(typeNames []string) map[string]any {
 	return objectSchema(
 		[]string{"type", "subject", "statement", "rationale"},
@@ -91,38 +163,6 @@ func knowledgeDraftSchema(typeNames []string) map[string]any {
 			"type": typeSchema(typeNames), "subject": map[string]any{"type": "string"},
 			"statement": map[string]any{"type": "string", "minLength": 1},
 			"rationale": map[string]any{"type": "string"},
-		},
-	)
-}
-
-func organizationActionSchema(typeNames []string) map[string]any {
-	null := map[string]any{"type": "null"}
-	ids := func(count int) map[string]any {
-		return map[string]any{
-			"type": "array", "minItems": count, "maxItems": count,
-			"items": map[string]any{"type": "string"},
-		}
-	}
-	resolution := func(kind string, count int, draft map[string]any) map[string]any {
-		return objectSchema(
-			[]string{"kind", "knowledge_ids", "draft"},
-			map[string]any{
-				"kind":          map[string]any{"type": "string", "enum": []string{kind}},
-				"knowledge_ids": ids(count), "draft": draft,
-			},
-		)
-	}
-	return objectSchema(
-		[]string{"knowledge_id", "resolution"},
-		map[string]any{
-			"knowledge_id": map[string]any{"type": "string"},
-			"resolution": map[string]any{"anyOf": []any{
-				resolution("discard", 0, null),
-				resolution("new", 0, null),
-				resolution("equivalent", 1, null),
-				resolution("conflicts", 1, null),
-				resolution("complements", 1, knowledgeDraftSchema(typeNames)),
-			}},
 		},
 	)
 }

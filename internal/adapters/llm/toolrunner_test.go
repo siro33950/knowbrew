@@ -58,7 +58,9 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 	if !reflect.DeepEqual(drawSchemas, []string{"feedstock_context"}) {
 		t.Fatalf("draw schemas = %#v", drawSchemas)
 	}
-	for _, task := range []Task{TaskExtract, TaskBrew} {
+	for _, task := range []Task{
+		TaskExtract, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
+	} {
 		if schemas := schemaNames(toolSchemas(task, testKnowledgeTypes)); len(schemas) != 0 {
 			t.Fatalf("%s schemas = %#v, want no tools", task, schemas)
 		}
@@ -67,7 +69,7 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 		if schemas := schemaNames(toolSchemas(task, testKnowledgeTypes)); len(schemas) != 0 {
 			t.Fatalf("%s schemas = %#v, want no tools", task, schemas)
 		}
-		encoded, err := json.Marshal(resultSchema(task, nil))
+		encoded, err := json.Marshal(resultSchema(task, nil, nil))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,15 +78,7 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 			t.Fatalf("%s result schema exposes the wrong reference field: %s", task, encoded)
 		}
 	}
-	encoded, err := json.Marshal(resultSchema(TaskBrew, testKnowledgeTypes))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(encoded), `"actions"`) || !strings.Contains(string(encoded), `"discard"`) {
-		t.Fatalf("brew result schema = %s", encoded)
-	}
-
-	drawResult := resultSchema(TaskDraw, []string{"observation", "guideline"})
+	drawResult := resultSchema(TaskDraw, []string{"observation", "guideline"}, nil)
 	properties := drawResult["properties"].(map[string]any)
 	items := properties["types"].(map[string]any)["items"].(map[string]any)
 	if got := items["enum"]; !reflect.DeepEqual(got, []string{"observation", "guideline"}) {
@@ -102,37 +96,75 @@ func TestToolSchemasExposeTaskSpecificOperations(t *testing.T) {
 		}
 	}
 
-	brewResult := resultSchema(TaskBrew, nil)
-	brewRequired := brewResult["required"].([]string)
-	brewProperties := brewResult["properties"].(map[string]any)
-	if !reflect.DeepEqual(brewRequired, []string{"actions"}) || brewProperties["actions"] == nil {
-		t.Fatalf("brew result schema = %#v", brewResult)
-	}
-	brewPrompt := toolSystemPrompt(TaskBrew)
-	for _, required := range []string{"Organize every supplied", "exactly one action", "Never call tools"} {
-		if !strings.Contains(brewPrompt, required) {
-			t.Fatalf("brew system prompt does not contain %q: %s", required, brewPrompt)
-		}
-	}
+}
 
-	encodedActions, err := json.Marshal(brewResult)
+func TestBrewPhaseSchemasSeparateGroupingComparisonAndRelation(t *testing.T) {
+	groupData, err := json.Marshal(resultSchema(
+		TaskBrewGroup, testKnowledgeTypes, []string{"kn-first", "kn-second"},
+	))
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(encodedActions)
-	for _, field := range []string{"actions", "knowledge_id", "resolution", "knowledge_ids"} {
-		if !strings.Contains(text, `"`+field+`"`) {
-			t.Fatalf("action schema missing %q: %s", field, text)
+	group := string(groupData)
+	for _, required := range []string{"groups", "knowledge_ids", "kn-first", "kn-second"} {
+		if !strings.Contains(group, `"`+required+`"`) {
+			t.Fatalf("group schema missing %q: %s", required, group)
 		}
 	}
-	for _, kind := range []string{"discard", "new", "equivalent", "complements", "conflicts"} {
-		if !strings.Contains(text, `"`+kind+`"`) {
-			t.Fatalf("action schema missing resolution %q: %s", kind, text)
+	if strings.Contains(group, `"actions"`) || strings.Contains(group, `"resolution"`) {
+		t.Fatalf("group schema exposes persistence actions: %s", group)
+	}
+
+	comparisonData, err := json.Marshal(resultSchema(TaskBrewCompare, testKnowledgeTypes, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	comparison := string(comparisonData)
+	for _, required := range []string{"judgment", "different", "same", "partial", "opposed", "invalid", "draft"} {
+		if !strings.Contains(comparison, `"`+required+`"`) {
+			t.Fatalf("comparison schema missing %q: %s", required, comparison)
 		}
 	}
-	for _, forbidden := range []string{"verification", "corrected_assertion", "assertion_id"} {
-		if strings.Contains(text, `"`+forbidden+`"`) {
-			t.Fatalf("structured decision exposes %q", forbidden)
+	for _, forbidden := range []string{"target_id", "knowledge_ids", "actions", "status"} {
+		if strings.Contains(comparison, `"`+forbidden+`"`) {
+			t.Fatalf("comparison schema exposes %q: %s", forbidden, comparison)
+		}
+	}
+
+	relationData, err := json.Marshal(resultSchema(
+		TaskBrewRelate, testKnowledgeTypes, []string{"kn-candidate-a", "kn-candidate-b"},
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	relation := string(relationData)
+	for _, required := range []string{"judgment", "target_id", "kn-candidate-a", "kn-candidate-b"} {
+		if !strings.Contains(relation, `"`+required+`"`) {
+			t.Fatalf("relation schema missing %q: %s", required, relation)
+		}
+	}
+	for _, forbidden := range []string{"knowledge_ids", "actions", "status", "feedstocks", "supersedes", "kn-conclusion"} {
+		if strings.Contains(relation, `"`+forbidden+`"`) {
+			t.Fatalf("relation schema exposes %q: %s", forbidden, relation)
+		}
+	}
+}
+
+func TestBrewPhaseTasksExposeNoToolsAndStateDomainConstraints(t *testing.T) {
+	for _, task := range []Task{TaskBrewGroup, TaskBrewCompare, TaskBrewRelate} {
+		if schemas := schemaNames(toolSchemas(task, testKnowledgeTypes)); len(schemas) != 0 {
+			t.Fatalf("%s schemas = %#v, want no tools", task, schemas)
+		}
+		if allowed := claudeAllowedTools("/bin/knowbrew", task); len(allowed) != 0 {
+			t.Fatalf("%s permissions = %#v, want no tools", task, allowed)
+		}
+	}
+	for _, task := range []Task{TaskBrewCompare, TaskBrewRelate} {
+		prompt := toolSystemPrompt(task)
+		for _, required := range []string{"itself", "share a source feedstock", "Never call tools"} {
+			if !strings.Contains(prompt, required) {
+				t.Fatalf("%s system prompt does not contain %q: %s", task, required, prompt)
+			}
 		}
 	}
 }
@@ -146,13 +178,13 @@ func TestInvocationEnvironmentReplacesAllInvocationScope(t *testing.T) {
 		config.InvocationTaskEnvironment + "=draw",
 	}
 	environment := invocationEnvironment(
-		base, "/current/config.toml", "feedstock-1", "invocation-1", TaskBrew,
+		base, "/current/config.toml", "feedstock-1", "invocation-1", TaskBrewGroup,
 	)
 	for _, test := range []struct{ key, want string }{
 		{config.ConfigEnvironment, "/current/config.toml"},
 		{config.InvocationFeedstockEnvironment, "feedstock-1"},
 		{config.InvocationIDEnvironment, "invocation-1"},
-		{config.InvocationTaskEnvironment, "brew"},
+		{config.InvocationTaskEnvironment, "brew_group"},
 	} {
 		var matches []string
 		for _, entry := range environment {
@@ -185,15 +217,19 @@ func TestToolRunnerUsesTaskSpecificAPIModelAndEffort(t *testing.T) {
 	}}, "/bin/knowbrew", t.TempDir(), nil)
 	runner.Client = &http.Client{Transport: transport}
 	for _, task := range []Task{
-		TaskDraw, TaskExtract, TaskBrew, TaskDistillSelect, TaskDistillGenerate,
+		TaskDraw, TaskExtract, TaskBrewGroup, TaskBrewCompare, TaskBrewRelate,
+		TaskDistillSelect, TaskDistillGenerate,
 	} {
 		if _, _, err := runner.complete(context.Background(), task, nil, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if !reflect.DeepEqual(models, []string{
-		"draw-fast", "extract-quality", "brew-quality", "distill-quality", "distill-quality",
-	}) || !reflect.DeepEqual(efforts, []string{"low", "medium", "high", "max", "max"}) {
+		"draw-fast", "extract-quality", "brew-quality", "brew-quality", "brew-quality",
+		"distill-quality", "distill-quality",
+	}) || !reflect.DeepEqual(efforts, []string{
+		"low", "medium", "high", "high", "high", "max", "max",
+	}) {
 		t.Fatalf("models = %#v, efforts = %#v", models, efforts)
 	}
 }

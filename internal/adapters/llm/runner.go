@@ -24,7 +24,9 @@ var ErrTimeout = errors.New("LLM backend timed out")
 const (
 	TaskDraw            = agent.TaskDraw
 	TaskExtract         = agent.TaskExtract
-	TaskBrew            = agent.TaskBrew
+	TaskBrewGroup       = agent.TaskBrewGroup
+	TaskBrewCompare     = agent.TaskBrewCompare
+	TaskBrewRelate      = agent.TaskBrewRelate
 	TaskDistillSelect   = agent.TaskDistillSelect
 	TaskDistillGenerate = agent.TaskDistillGenerate
 
@@ -86,7 +88,9 @@ func (runner *CommandRunner) Run(
 	if err != nil {
 		return RunResult{}, err
 	}
-	schemaData, err := json.Marshal(resultSchema(task, typeNames))
+	schemaData, err := json.Marshal(resultSchema(
+		task, typeNames, agent.KnowledgeIDChoicesFromContext(ctx),
+	))
 	if err != nil {
 		return RunResult{}, fmt.Errorf("encode result schema: %w", err)
 	}
@@ -106,7 +110,7 @@ func (runner *CommandRunner) Run(
 	switch runner.Config.LLM.Backend {
 	case "claude-cli":
 		args := []string{
-			"-p", prompt,
+			"-p",
 			"--permission-mode", "dontAsk",
 			"--safe-mode",
 			"--no-session-persistence",
@@ -133,8 +137,7 @@ func (runner *CommandRunner) Run(
 			args = append(args, "-c", "model_reasoning_effort="+effort)
 		}
 		sandbox := "workspace-write"
-		if task == TaskExtract || task == TaskBrew ||
-			task == TaskDistillSelect || task == TaskDistillGenerate {
+		if isReadOnlyTask(task) {
 			sandbox = "read-only"
 		}
 		args = append(args,
@@ -145,11 +148,12 @@ func (runner *CommandRunner) Run(
 		if model != "" {
 			args = append(args, "--model", model)
 		}
-		args = append(args, prompt)
+		args = append(args, "-")
 		command = exec.CommandContext(runContext, "codex", args...)
 	default:
 		return RunResult{}, fmt.Errorf("unsupported command LLM backend %q", runner.Config.LLM.Backend)
 	}
+	command.Stdin = strings.NewReader(prompt)
 	configureCommandTermination(command)
 	command.Dir = runner.WorkDir
 	invocationID := newInvocationID()
@@ -236,7 +240,7 @@ func modelForTask(cfg config.Config, task Task) (string, error) {
 		return strings.TrimSpace(cfg.LLM.DrawDraftModel), nil
 	case TaskExtract:
 		return strings.TrimSpace(cfg.LLM.DrawExtractModel), nil
-	case TaskBrew:
+	case TaskBrewGroup, TaskBrewCompare, TaskBrewRelate:
 		return strings.TrimSpace(cfg.LLM.BrewModel), nil
 	case TaskDistillSelect, TaskDistillGenerate:
 		return strings.TrimSpace(cfg.LLM.DistillModel), nil
@@ -251,7 +255,7 @@ func effortForTask(cfg config.Config, task Task) (string, error) {
 		return cfg.LLM.DrawDraftEffort, nil
 	case TaskExtract:
 		return cfg.LLM.DrawExtractEffort, nil
-	case TaskBrew:
+	case TaskBrewGroup, TaskBrewCompare, TaskBrewRelate:
 		return cfg.LLM.BrewEffort, nil
 	case TaskDistillSelect, TaskDistillGenerate:
 		return cfg.LLM.DistillEffort, nil
@@ -346,14 +350,22 @@ func claudeAllowedTools(executable string, task Task) []string {
 	pattern := func(command string) string {
 		return "Bash(" + executable + " " + command + ")"
 	}
-	if task == TaskExtract || task == TaskBrew ||
-		task == TaskDistillSelect || task == TaskDistillGenerate {
+	if isReadOnlyTask(task) {
 		return nil
 	}
 	if task == TaskDraw {
 		return []string{pattern("feedstock context *")}
 	}
 	return nil
+}
+
+func isBrewTask(task Task) bool {
+	return task == TaskBrewGroup || task == TaskBrewCompare || task == TaskBrewRelate
+}
+
+func isReadOnlyTask(task Task) bool {
+	return task == TaskExtract || isBrewTask(task) ||
+		task == TaskDistillSelect || task == TaskDistillGenerate
 }
 
 func writeTemporaryFile(pattern string, data []byte) (string, error) {

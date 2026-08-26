@@ -502,19 +502,21 @@ type KnowledgeFile struct {
 }
 
 func (s *Store) FindKnowledge(id string) (KnowledgeFile, error) {
-	if err := domain.ValidateIdentifier(id, "knowledge ID"); err != nil {
-		return KnowledgeFile{}, err
-	}
-	files, _, err := s.ListAllKnowledge()
+	path, err := s.KnowledgePath(id)
 	if err != nil {
 		return KnowledgeFile{}, err
 	}
-	for _, file := range files {
-		if file.Knowledge.ID == id {
-			return file, nil
-		}
+	knowledge, body, err := s.ReadKnowledge(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return KnowledgeFile{}, fmt.Errorf("knowledge %q was not found", id)
 	}
-	return KnowledgeFile{}, fmt.Errorf("knowledge %q was not found", id)
+	if err != nil {
+		return KnowledgeFile{}, err
+	}
+	if knowledge.ID != id {
+		return KnowledgeFile{}, fmt.Errorf("knowledge %q was not found", id)
+	}
+	return KnowledgeFile{Path: path, Knowledge: knowledge, Body: body}, nil
 }
 
 func (s *Store) AddKnowledgeFeedstocks(id string, feedstocks []string, when time.Time) error {

@@ -536,6 +536,145 @@ func TestSearchSupportsJapaneseEnglishShortTermsAndTokenBudget(t *testing.T) {
 	}
 }
 
+func TestTextSearchQueryBuildsDeduplicatedUnicodeTrigramOR(t *testing.T) {
+	query := newTextSearchQuery([]string{"全文検索", "全文検", "Go"})
+	if query.match != `"全文検" OR "文検索"` {
+		t.Fatalf("FTS expression = %q", query.match)
+	}
+	if !reflect.DeepEqual(query.fallbackTerms, []string{"Go"}) {
+		t.Fatalf("fallback terms = %#v", query.fallbackTerms)
+	}
+}
+
+func TestSearchLongKeywordMatchesAnyUnicodeTrigram(t *testing.T) {
+	dataStore := newStore(t)
+	want := writeFeedstock(
+		t, dataStore, "fs-unicode-trigram", time.Now().UTC(), "文検索だけを含む記録",
+	)
+	writeFeedstock(t, dataStore, "fs-unrelated", time.Now().UTC(), "無関係な記録")
+
+	response, err := Search(context.Background(), dataStore, SearchOptions{
+		Target: TargetFeedstock, Keywords: []string{"全文検索"}, Limit: 10, MaxTokens: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Total != 1 || len(response.Results) != 1 || response.Results[0].ID != want.ID {
+		t.Fatalf("trigram response = %#v", response)
+	}
+}
+
+func TestSearchMultipleKeywordsUseORForEveryPublicTarget(t *testing.T) {
+	dataStore := newStore(t)
+	feedstock := writeFeedstock(
+		t, dataStore, "fs-keyword-or", time.Now().UTC(), "cobalt feedstock",
+	)
+	writeKnowledge(
+		t, dataStore, "knowledge-keyword-or", feedstock.ID,
+		domain.StatusActive, "cobalt knowledge",
+	)
+	writeDistilledDocumentFile(t, dataStore, "document-keyword-or", "concept", "cobalt document")
+
+	for _, test := range []struct {
+		target Target
+		want   string
+	}{
+		{target: TargetFeedstock, want: feedstock.ID},
+		{target: TargetKnowledge, want: "knowledge-keyword-or"},
+		{target: TargetDocument, want: "document-keyword-or/concept"},
+	} {
+		t.Run(string(test.target), func(t *testing.T) {
+			response, err := Search(context.Background(), dataStore, SearchOptions{
+				Target: test.target, Keywords: []string{"cobalt", "zircon"},
+				Limit: 10, MaxTokens: 1000,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if response.Total != 1 || len(response.Results) != 1 || response.Results[0].ID != test.want {
+				t.Fatalf("%s response = %#v", test.target, response)
+			}
+		})
+	}
+}
+
+func TestSearchRanksFTSBeforeShortFallbackAndFallbackByMatchCount(t *testing.T) {
+	dataStore := newStore(t)
+	base := time.Date(2026, 8, 24, 0, 0, 0, 0, time.UTC)
+	writeFeedstock(t, dataStore, "fs-fts", base, "rollback policy")
+	writeFeedstock(t, dataStore, "fs-fallback-one", base.Add(3*time.Second), "Go tooling")
+	writeFeedstock(t, dataStore, "fs-fallback-two", base.Add(time.Second), "Go and AI tooling")
+	writeFeedstock(t, dataStore, "fs-unmatched", base.Add(4*time.Second), "unrelated")
+
+	response, err := Search(context.Background(), dataStore, SearchOptions{
+		Target: TargetFeedstock, Keywords: []string{"rollback", "Go", "AI"},
+		Limit: 10, MaxTokens: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"fs-fts", "fs-fallback-two", "fs-fallback-one"}
+	if response.Total != len(want) || len(response.Results) != len(want) {
+		t.Fatalf("ranked response = %#v", response)
+	}
+	for index, id := range want {
+		if response.Results[index].ID != id {
+			t.Fatalf("result %d = %q, want %q: %#v", index, response.Results[index].ID, id, response)
+		}
+	}
+}
+
+func TestSearchShortFallbackEscapesLIKEWildcards(t *testing.T) {
+	dataStore := newStore(t)
+	want := writeFeedstock(t, dataStore, "fs-percent", time.Now().UTC(), "progress is 50%")
+	writeFeedstock(t, dataStore, "fs-no-percent", time.Now().UTC(), "progress is complete")
+
+	response, err := Search(context.Background(), dataStore, SearchOptions{
+		Target: TargetFeedstock, Keywords: []string{"%"}, Limit: 10, MaxTokens: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Total != 1 || len(response.Results) != 1 || response.Results[0].ID != want.ID {
+		t.Fatalf("escaped fallback response = %#v", response)
+	}
+}
+
+func TestSearchFTSTiesUseTimestampAndID(t *testing.T) {
+	dataStore := newStore(t)
+	timestamp := time.Date(2026, 8, 24, 0, 0, 0, 0, time.UTC)
+	writeFeedstock(t, dataStore, "fs-z", timestamp, "stable ranking marker")
+	writeFeedstock(t, dataStore, "fs-a", timestamp, "stable ranking marker")
+
+	response, err := Search(context.Background(), dataStore, SearchOptions{
+		Target: TargetFeedstock, Keywords: []string{"stable ranking marker"},
+		Limit: 10, MaxTokens: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Results) != 2 || response.Results[0].ID != "fs-a" || response.Results[1].ID != "fs-z" {
+		t.Fatalf("stable ranking response = %#v", response)
+	}
+}
+
+func TestSearchFTSRanksByBM25BeforeTimestamp(t *testing.T) {
+	dataStore := newStore(t)
+	base := time.Date(2026, 8, 24, 0, 0, 0, 0, time.UTC)
+	writeFeedstock(t, dataStore, "fs-strong", base, "rollback rollback rollback")
+	writeFeedstock(t, dataStore, "fs-weak", base.Add(time.Hour), "oll is the only matching trigram")
+
+	response, err := Search(context.Background(), dataStore, SearchOptions{
+		Target: TargetFeedstock, Keywords: []string{"rollback"}, Limit: 10, MaxTokens: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Results) != 2 || response.Results[0].ID != "fs-strong" || response.Results[1].ID != "fs-weak" {
+		t.Fatalf("BM25 ranking response = %#v", response)
+	}
+}
+
 func TestIncrementalFeedstockSyncUpdatesClassificationFields(t *testing.T) {
 	dataStore := newStore(t)
 	feedstock := domain.Feedstock{
@@ -549,7 +688,7 @@ func TestIncrementalFeedstockSyncUpdatesClassificationFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, err := Search(context.Background(), dataStore, SearchOptions{
-		Target: TargetFeedstock, Keywords: []string{"raw-before-classification"},
+		Target: TargetFeedstock, Keywords: []string{"raw-before-drafting-only"},
 		Limit: 10, MaxTokens: 1000,
 	})
 	if err != nil {

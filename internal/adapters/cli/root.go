@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/siro33950/knowbrew/internal/adapters/config"
@@ -40,8 +42,17 @@ import (
 var version = "dev"
 
 func Execute() error {
+	ctx, stop := signalContext()
+	defer stop()
 	command := newRootCommand()
-	return command.Execute()
+	return command.ExecuteContext(ctx)
+}
+
+// signalContext cancels the command context on interrupt. LLM backends run in
+// their own process group, so they never receive the terminal's signal; the
+// cancellation is what kills them instead of leaving them behind.
+func signalContext() (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 }
 
 func newRootCommand() *cobra.Command {
@@ -325,9 +336,15 @@ func newBrewCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			encoder, encoderErr := embeddingadapter.Open(cfg.Root, cfg.Embedding)
+			gateway := query.Gateway{Store: repository.Store, Encoder: encoder}
+			synchronizer := query.Synchronizer{
+				Service: searchapp.Service{Gateway: gateway}, Encoder: encoder,
+			}
 			service := brew.Service{
 				Settings: brew.Settings{
 					Concurrency: cfg.Draw.Concurrency,
+					BatchSize:   cfg.Brew.BatchSize,
 					Backend:     cfg.LLM.Backend,
 					Model:       cfg.LLM.BrewModel,
 				},
@@ -338,9 +355,16 @@ func newBrewCommand() *cobra.Command {
 				Claimer: runlock.FileClaimer{
 					Root: cfg.Root, Namespace: "subject-claims",
 				},
-				SearchIndex: drawSearchIndex{Config: cfg, Store: repository.Store},
+				SearchIndex: synchronizer,
+				Candidates:  gateway,
 			}
-			summary, err := service.RunWithOptions(command.Context(), options)
+			summary, runErr := service.RunWithOptions(command.Context(), options)
+			if encoderErr != nil {
+				diagnostic.Add(&summary.Warnings, display,
+					diagnostic.FromError("embedding", encoderErr),
+				)
+			}
+			err = errors.Join(runErr, synchronizer.Close())
 			if err != nil {
 				display.Abort()
 				return err
